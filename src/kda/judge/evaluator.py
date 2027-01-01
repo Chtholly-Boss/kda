@@ -40,7 +40,17 @@ from .report import (
     build_report,
 )
 
-DEFAULT_ALLOWED_SUFFIXES = (".py", ".cuh", ".cu", ".h", ".hpp", ".cpp", ".cc", ".json")
+DEFAULT_ALLOWED_SUFFIXES = (
+    ".py",
+    ".cuh",
+    ".cu",
+    ".asc",
+    ".h",
+    ".hpp",
+    ".cpp",
+    ".cc",
+    ".json",
+)
 DEFAULT_MAX_FILE_BYTES = 2_000_000
 DEFAULT_MAX_FILES = 32
 DEFAULT_MAX_MEMBERS = 4096

@@ -38,6 +38,13 @@ from typing import Literal
 from kda.datasets import datasets_root
 
 from .. import gpu_clocks
+from ..accelerator import (
+    ASCEND_VISIBLE_ENV,
+    CUDA_VISIBLE_ENV,
+    detect_accelerator,
+    query_cann_version,
+    visible_devices_env_var,
+)
 from .executor import (
     DATASETS_DIR,
     MAX_JOB_TIMEOUT_S,
@@ -191,7 +198,8 @@ class NativeExecutor(LocalGpuExecutor):
         self.pin_environment = pin_environment
         self.lease_gpus = lease_gpus
         if not lease_gpus:
-            visible = os.environ.get("CUDA_VISIBLE_DEVICES", "")
+            vis_key = visible_devices_env_var()
+            visible = os.environ.get(vis_key) or os.environ.get(CUDA_VISIBLE_ENV, "")
             gpus, gpu_indices = [visible.split(",")[0].strip() or "0"], None
         super().__init__(
             gpus=gpus,
@@ -286,16 +294,21 @@ class NativeExecutor(LocalGpuExecutor):
 
     def _query_provenance(self, gpu: str) -> ExecProvenance:
         if self._cuda_version is None:
-            with contextlib.suppress(OSError, subprocess.SubprocessError):
-                nvcc_out = subprocess.run(
-                    ["nvcc", "--version"],
-                    check=True,
-                    capture_output=True,
-                    text=True,
-                    timeout=QUERY_TIMEOUT_S,
-                    env=self._toolchain_env(),
-                ).stdout
-                self._cuda_version = parse_cuda_version(nvcc_out)
+            if detect_accelerator() == "npu":
+                self._cuda_version = query_cann_version(
+                    env=self._toolchain_env(), timeout=QUERY_TIMEOUT_S
+                )
+            else:
+                with contextlib.suppress(OSError, subprocess.SubprocessError):
+                    nvcc_out = subprocess.run(
+                        ["nvcc", "--version"],
+                        check=True,
+                        capture_output=True,
+                        text=True,
+                        timeout=QUERY_TIMEOUT_S,
+                        env=self._toolchain_env(),
+                    ).stdout
+                    self._cuda_version = parse_cuda_version(nvcc_out)
         model, driver = self._query_gpu_smi(gpu)
         return ExecProvenance(
             runtime_digest=self.environment_digest,
@@ -423,10 +436,13 @@ class NativeExecutor(LocalGpuExecutor):
                     **req_env,
                     "PYTHONDONTWRITEBYTECODE": "1",
                 }
+                vis_var = visible_devices_env_var()
                 if self.lease_gpus:
-                    env["CUDA_VISIBLE_DEVICES"] = ",".join(device_ids(lease.gpus))
-                elif "CUDA_VISIBLE_DEVICES" in os.environ:
-                    env["CUDA_VISIBLE_DEVICES"] = os.environ["CUDA_VISIBLE_DEVICES"]
+                    env[vis_var] = ",".join(device_ids(lease.gpus))
+                elif vis_var in os.environ:
+                    env[vis_var] = os.environ[vis_var]
+                elif vis_var == ASCEND_VISIBLE_ENV and CUDA_VISIBLE_ENV in os.environ:
+                    env[vis_var] = os.environ[CUDA_VISIBLE_ENV]
                 if applied is not None:  # only a clock every card read back after the lock
                     env[gpu_clocks.ENV] = str(applied)
                 cwd = resolve_working_dir(work, request.cwd)

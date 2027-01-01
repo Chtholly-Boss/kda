@@ -21,6 +21,8 @@ import sys
 from collections.abc import Iterable
 from pathlib import Path
 
+from .accelerator import detect_accelerator, query_npu_smi_processes
+
 # One directory, shared by the broker and every judge on this host, so a card
 # locked by either is visible to the other.
 DEFAULT_LOCK_DIR = Path(os.environ.get("TMPDIR", "/tmp")) / "kda-gpu-locks"
@@ -70,22 +72,30 @@ def foreign_pids(gpu_index, container_id: str | None = None) -> list[int]:
     NVML so GPU-less hosts (tests/CI) still run — with no interference guard.
     """
     global _nvml_warned
-    try:
-        import pynvml
-
-        pynvml.nvmlInit()
+    if detect_accelerator() == "npu":
         try:
-            handle = pynvml.nvmlDeviceGetHandleByIndex(int(gpu_index))
-            pids = [p.pid for p in pynvml.nvmlDeviceGetComputeRunningProcesses(handle)]
-        finally:
-            pynvml.nvmlShutdown()
-    except Exception:  # noqa: BLE001 - NVML is optional on CPU-only hosts.
-        if not _nvml_warned:
-            _nvml_warned = True
-            sys.stderr.write(
-                "kda: NVML probe unavailable; foreign-process detection disabled\n"
-            )
-        return []
+            pids = query_npu_smi_processes(int(gpu_index))
+        except Exception:  # noqa: BLE001 - fail open when npu-smi is unavailable.
+            pids = []
+    else:
+        try:
+            import pynvml
+
+            pynvml.nvmlInit()
+            try:
+                handle = pynvml.nvmlDeviceGetHandleByIndex(int(gpu_index))
+                pids = [
+                    p.pid for p in pynvml.nvmlDeviceGetComputeRunningProcesses(handle)
+                ]
+            finally:
+                pynvml.nvmlShutdown()
+        except Exception:  # noqa: BLE001 - NVML is optional on CPU-only hosts.
+            if not _nvml_warned:
+                _nvml_warned = True
+                sys.stderr.write(
+                    "kda: NVML probe unavailable; foreign-process detection disabled\n"
+                )
+            return []
 
     if container_id is None:
         return pids
