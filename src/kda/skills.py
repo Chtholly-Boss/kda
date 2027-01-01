@@ -39,8 +39,8 @@ SKILLS = {
     ),
 }
 
-# Codex also discovers .agents/skills. Mounting there would list each skill twice.
-SKILL_DESTINATIONS = (".claude/skills", ".codex/skills", ".kimi-code/skills")
+# Include .agents/skills so Antigravity CLI (`agy`) discovers staged KDA skills.
+SKILL_DESTINATIONS = (".claude/skills", ".codex/skills", ".kimi-code/skills", ".agents/skills")
 _IGNORE = shutil.ignore_patterns(
     ".git", "__pycache__", "*.pyc", ".pytest_cache", ".ruff_cache"
 )

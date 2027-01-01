@@ -55,10 +55,14 @@ def test_missing_skill_content_is_refused(tmp_path):
 def test_manual_staging_copies_the_skills_into_each_agent_directory(tmp_path):
     sources = [ROOT / name for name in skills.default_skills("h200")]
     skills.stage_skills(tmp_path, sources)
-    for destination in (".claude/skills", ".codex/skills", ".kimi-code/skills"):
+    for destination in (
+        ".claude/skills",
+        ".codex/skills",
+        ".kimi-code/skills",
+        ".agents/skills",
+    ):
         for source in sources:
             assert (tmp_path / destination / source.name / "SKILL.md").is_file()
-    assert not (tmp_path / ".agents/skills").exists()
 
 
 def test_snapshot_is_stable_across_seeds(tmp_path):
