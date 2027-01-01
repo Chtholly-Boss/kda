@@ -15,10 +15,26 @@ def test_registry_matches_the_bundled_skills():
     assert (
         names
         == set(skills.SKILLS)
-        == {"sm90-hardware", "sm100-hardware", "kernel-profiling"}
+        == {
+            "sm90-hardware",
+            "sm100-hardware",
+            "kernel-profiling",
+            "ascend950-hardware",
+            "ascend-kernel-profiling",
+        }
     )
     for name in names:
         assert f"name: {name}\n" in (ROOT / name / "SKILL.md").read_text()
+
+
+def test_ascend950_targets_select_ascend_hardware_and_profiling_skills():
+    for target in ("ascend950", "ascend950dt", "950dt", "ascend950pr", "950pr"):
+        assert skills.default_skills(target) == (
+            "ascend950-hardware",
+            "ascend-kernel-profiling",
+        )
+    with pytest.raises(ValueError, match="one hardware skill"):
+        skills.parse_skills("sm100-hardware,ascend950-hardware")
 
 
 def test_explicit_selection():

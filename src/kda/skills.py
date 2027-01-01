@@ -17,6 +17,7 @@ class GpuTarget(NamedTuple):
     capability: str
     arch: str
     hardware_skill: str
+    profiling_skill: str = "kernel-profiling"
 
 
 # --gpu describes the worker, which may be remote from the launcher.
@@ -27,6 +28,21 @@ GPU_TARGETS = {
     "gb200": GpuTarget("10.0", "sm_100a", "sm100-hardware"),
     "b300": GpuTarget("10.3", "sm_103a", "sm100-hardware"),
     "gb300": GpuTarget("10.3", "sm_103a", "sm100-hardware"),
+    "ascend950": GpuTarget(
+        "dav-3510", "dav-3510", "ascend950-hardware", "ascend-kernel-profiling"
+    ),
+    "ascend950dt": GpuTarget(
+        "dav-3510", "dav-3510", "ascend950-hardware", "ascend-kernel-profiling"
+    ),
+    "950dt": GpuTarget(
+        "dav-3510", "dav-3510", "ascend950-hardware", "ascend-kernel-profiling"
+    ),
+    "ascend950pr": GpuTarget(
+        "dav-3510", "dav-3510", "ascend950-hardware", "ascend-kernel-profiling"
+    ),
+    "950pr": GpuTarget(
+        "dav-3510", "dav-3510", "ascend950-hardware", "ascend-kernel-profiling"
+    ),
 }
 
 # Keys are directory names under skills/. Values go into the cell's AGENTS.md.
@@ -36,6 +52,14 @@ SKILLS = {
     "kernel-profiling": (
         "Plan the pipeline, measure the critical path and analyze Nsight Compute reports. "
         "Profile a separate probe because the benchmark already uses CUPTI."
+    ),
+    "ascend950-hardware": (
+        "Check Ascend 950 (dav-3510) multi-SKU limits, 1C:2V BIU/Fixpipe arbitration, "
+        "L1/UB layouts, synchronization contracts, bisheng flags, and static SASS/source checks."
+    ),
+    "ascend-kernel-profiling": (
+        "Plan the 1C:2V cycle budget, measure with MSPTI + cold L2, diagnose msprof/ffts_profile "
+        "pipe bottlenecks and msobjdump disassembly, and bound kernels against SKU peaks."
     ),
 }
 
@@ -47,7 +71,8 @@ _IGNORE = shutil.ignore_patterns(
 
 
 def default_skills(gpu: str) -> tuple[str, str]:
-    return GPU_TARGETS[gpu].hardware_skill, "kernel-profiling"
+    target = GPU_TARGETS[gpu]
+    return target.hardware_skill, target.profiling_skill
 
 
 def _usage(name: str) -> str:
