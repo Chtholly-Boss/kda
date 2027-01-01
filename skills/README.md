@@ -1,14 +1,17 @@
 # Kernel skills
 
-KDA ships three skills. The [launcher](../launcher/README.md) reads the target
-worker model from `--gpu`, even when the controller has no GPU. Each cell gets
-one hardware skill and [`kernel-profiling`](kernel-profiling/SKILL.md).
+KDA ships hardware and profiling skills for NVIDIA GPUs and Huawei Ascend 950 NPUs.
+The [launcher](../launcher/README.md) reads the target worker model from `--gpu`,
+even when the controller has no accelerator. Each cell gets one hardware skill and
+its matching profiling skill ([`kernel-profiling`](kernel-profiling/SKILL.md) for
+NVIDIA, [`ascend-kernel-profiling`](ascend-kernel-profiling/SKILL.md) for Ascend).
 
-| Worker model | Build target | Hardware skill |
-| --- | --- | --- |
-| `h100`, `h200` | `sm_90a` | [`sm90-hardware`](sm90-hardware/SKILL.md) |
-| `b200`, `gb200` | `sm_100a` | [`sm100-hardware`](sm100-hardware/SKILL.md) |
-| `b300`, `gb300` | `sm_103a` | [`sm100-hardware`](sm100-hardware/SKILL.md) |
+| Worker model | Build target | Hardware skill | Profiling skill |
+| --- | --- | --- | --- |
+| `h100`, `h200` | `sm_90a` | [`sm90-hardware`](sm90-hardware/SKILL.md) | [`kernel-profiling`](kernel-profiling/SKILL.md) |
+| `b200`, `gb200` | `sm_100a` | [`sm100-hardware`](sm100-hardware/SKILL.md) | [`kernel-profiling`](kernel-profiling/SKILL.md) |
+| `b300`, `gb300` | `sm_103a` | [`sm100-hardware`](sm100-hardware/SKILL.md) | [`kernel-profiling`](kernel-profiling/SKILL.md) |
+| `ascend950`, `ascend950dt`, `950dt`, `ascend950pr`, `950pr` | `dav-3510` | [`ascend950-hardware`](ascend950-hardware/SKILL.md) | [`ascend-kernel-profiling`](ascend-kernel-profiling/SKILL.md) |
 
 The [registry](../src/kda/skills.py) sets both the architecture in
 `repo/AGENTS.md` and the default skills. Choose a task and runtime built
