@@ -67,17 +67,17 @@ def confine(
     Landlock does not cover chmod, chown or utime, nor, before ABI 6, signals.
 
     Raises:
-      OSError: If the kernel has no Landlock, or one without ABI 2 (renames across
-        directories, which every JIT cache makes): nothing is confined then, and nothing
-        must run.
+      OSError: If the kernel has no Landlock (ABI < 1): nothing is confined then, and
+        nothing must run. ABI >= 2 additionally enables ``LANDLOCK_ACCESS_FS_REFER``
+        for cross-directory renames.
     """
     libc = ctypes.CDLL(None, use_errno=True)
     libc.syscall.restype = ctypes.c_long
     abi = libc.syscall(
         _CREATE_RULESET, None, ctypes.c_size_t(0), _CREATE_RULESET_VERSION
     )
-    if abi < 2:
-        raise OSError(ctypes.get_errno(), f"Landlock ABI 2 is not available ({abi})")
+    if abi < 1:
+        raise OSError(ctypes.get_errno(), f"Landlock is not available ({abi})")
     handled = _handled(abi)
     attr = _RulesetAttr(handled, 0, 0)
     size = 8
