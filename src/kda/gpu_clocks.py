@@ -17,6 +17,8 @@ from __future__ import annotations
 import os
 import subprocess
 
+from .harness.accelerator import detect_accelerator
+
 # What a job sees when its card is locked.
 ENV = "LOCKED_GPU_CLOCK_MHZ"
 # gpu-run's exit status when the host does not allow locking (as the skills' run_on_exclusive_gpu.sh).
@@ -70,6 +72,8 @@ def lock_sm_clock(gpu: int | str, mhz: int) -> None:
       ClockLockDenied: the host does not let this user change clocks.
       ClockLockFailed: nvidia-smi failed otherwise; the card may be locked, so reset it.
     """
+    if detect_accelerator() == "npu":
+        raise ClockLockDenied("Ascend NPU does not support host clock locking")
     try:
         done = _smi(gpu, "-lgc", f"{mhz},{mhz}")
     except FileNotFoundError as exc:  # no sudo on this host
@@ -108,6 +112,8 @@ def applied_sm_clock(gpu: int | str) -> int | None:
 
 def reset_sm_clock(gpu: int | str) -> bool:
     """Undo :func:`lock_sm_clock` on card ``gpu``; whether it worked."""
+    if detect_accelerator() == "npu":
+        return True
     try:
         return _smi(gpu, "-rgc").returncode == 0
     except (OSError, subprocess.TimeoutExpired):

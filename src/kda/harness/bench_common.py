@@ -27,6 +27,21 @@ from pathlib import Path
 
 import torch
 
+from .accelerator import (
+    ASCEND_RUNTIME_ENV_KEYS,
+    ASCEND_VISIBLE_ENV,
+    backend_module,
+    detect_accelerator,
+    device_type_of,
+    ensure_torch_npu,
+    init_device,
+    npu_device_environment,
+    query_cann_version,
+    query_npu_smi_device_ids,
+    set_device,
+    synchronize,
+)
+
 from . import size_policy as _size_policy
 from .graph_rebind import rebind as _rebind
 from .verify import (
@@ -81,7 +96,35 @@ def env_str(name: str, default: str) -> str:
     return default if raw in (None, "") else raw
 
 
+def _choose_npu_device(device_setting: str) -> torch.device:
+    ensure_torch_npu(torch)
+    init_device(torch, "npu")
+    _deny_process_inspection()
+    if device_setting != "auto":
+        device = torch.device(device_setting)
+        set_device(torch, device)
+        return device
+
+    visible = os.environ.get(ASCEND_VISIBLE_ENV, "").strip()
+    if visible:
+        tokens = [token.strip() for token in visible.split(",") if token.strip()]
+        local_idx = 0
+        physical = tokens[0]
+    else:
+        ids = query_npu_smi_device_ids()
+        local_idx = 0
+        physical = str(ids[0]) if ids else "0"
+    device = torch.device(f"npu:{local_idx}")
+    set_device(torch, device)
+    print(f"selected NPU npu:{local_idx} (physical_id={physical})")
+    return device
+
+
 def choose_device(device_setting: str) -> torch.device:
+    if device_type_of(device_setting) == "npu" or (
+        device_setting == "auto" and detect_accelerator(torch_mod=torch) == "npu"
+    ):
+        return _choose_npu_device(device_setting)
     # CUDA initializes local IPC before the conductor becomes non-dumpable.
     # An offline fence's syscall supervisor cannot inspect that IPC after this
     # protection is enabled. No candidate is loaded until after device setup.
@@ -533,8 +576,46 @@ def _cute_dsl_version() -> str:
         return "unknown"
 
 
+def _capture_npu_environment(device: torch.device) -> dict:
+    from .npu_timer import mspti_version
+
+    ensure_torch_npu(torch)
+    props = backend_module(torch, device).get_device_properties(device)
+    torch_npu_ver = "unknown"
+    try:
+        torch_npu_mod = importlib.import_module("torch_npu")
+        torch_npu_ver = str(getattr(torch_npu_mod, "__version__", "unknown"))
+    except Exception:  # noqa: BLE001
+        pass
+    env = {
+        "accelerator": "npu",
+        "gpu_name": getattr(props, "name", "unknown"),
+        "total_memory_bytes": getattr(props, "total_memory", "unavailable"),
+        "cube_core_num": getattr(props, "cube_core_num", "unavailable"),
+        "vector_core_num": getattr(props, "vector_core_num", "unavailable"),
+        "multiprocessor_count": getattr(props, "multi_processor_count", "unavailable"),
+        "l2_cache_size_bytes": getattr(props, "L2_cache_size", "unavailable"),
+        "cann_version": query_cann_version(),
+        "torch_npu_version": torch_npu_ver,
+        "torch_version": str(torch.__version__),
+        "mspti_version": mspti_version(),
+        "python_version": sys.version,
+        "python_implementation": platform.python_implementation(),
+        "platform": platform.platform(),
+        "libc": list(platform.libc_ver()),
+        "python_packages_sha256": _python_packages_sha256(),
+        "runtime_environment": {
+            name: os.environ.get(name, "") for name in ASCEND_RUNTIME_ENV_KEYS
+        },
+    }
+    env.update(npu_device_environment(torch, device, props=props))
+    return env
+
+
 def capture_environment(device: torch.device) -> dict:
     """Capture the exact hardware and software identity used by a frozen trace."""
+    if device_type_of(device) == "npu":
+        return _capture_npu_environment(device)
     props = torch.cuda.get_device_properties(device)
     env = {
         "gpu_name": props.name,
@@ -855,6 +936,21 @@ def time_fn(
     aggregate=statistics.median,
     keep_busy=True,
 ):
+    if device_type_of(device) == "npu":
+        from .npu_timer import time_npu_fn
+
+        return time_npu_fn(
+            fn,
+            tuple(args),
+            device,
+            warmup,
+            iters,
+            use_graph=use_cuda_graph,
+            aggregate=aggregate,
+            keep_busy=keep_busy,
+            cold_l2_cache=TIMER_PROTOCOL["cold_l2_cache"],
+            torch_mod=torch,
+        )
     del device  # Kept in the shared timing API; CUPTI selects the active CUDA device.
     _reset_persisting_l2_cache()
     _require_cupti()
@@ -1237,7 +1333,7 @@ def _time_isolated_candidate(
             # The inputs are made on the device: finish them here, or a large input's
             # generation is still running when the candidate's call starts and counts
             # against the wall-clock bound.
-            torch.cuda.synchronize(device)
+            synchronize(torch, device)
             return args, reference_args
 
         (
@@ -1266,7 +1362,7 @@ def _time_isolated_candidate(
             captured_raw_args = clone_args(reference_args) if need_inputs else None
             with torch.no_grad():
                 ref = correctness_fn(*reference_args)
-            torch.cuda.synchronize(device)
+            synchronize(torch, device)
             check = active_verify(
                 got,
                 ref,
@@ -1323,7 +1419,7 @@ def _time_isolated_candidate(
             )
             with torch.no_grad():
                 ref = (rebind_correctness_fn or correctness_fn)(*reference_inputs)
-            torch.cuda.synchronize(device)
+            synchronize(torch, device)
             check = active_verify(
                 output,
                 ref,

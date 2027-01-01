@@ -106,8 +106,73 @@ Write the kernel in `solution/`.
 """,
 )
 
+_ASCENDC = LanguageProfile(
+    name="ascendc",
+    title="Ascend C",
+    objective="Ascend C",
+    authoring_scope=(
+        "You may use standard CANN / Ascend C headers and low-level `asc_*` intrinsics, "
+        "but all core kernel logic must be written by you inside this repository."
+    ),
+    language_rule=(
+        "- The kernel must be developed in Ascend C (compiled with `bisheng` / `ccec` "
+        "and loaded through a Python extension or ctypes/PyBind wrapper). "
+        "Do not call library kernels (e.g. `aclnn`, `torch_npu` fused ops) or the baseline "
+        "for the core computation. Compile before timed graph/eager evaluation."
+    ),
+)
+
+_TRITON_ASCEND = LanguageProfile(
+    name="triton_ascend",
+    title="Triton-Ascend",
+    objective="Triton-Ascend",
+    authoring_scope="Write your Triton-Ascend kernels and Python launch code in this repository.",
+    language_rule=(
+        "- Implement all NPU computation in your own `@triton.jit` kernels targeting Ascend NPU. "
+        "Python may allocate outputs, select launch grids and dispatch kernels. "
+        "Do not copy or call library kernels or the baseline. Complete compilation and "
+        "autotuning before timed evaluation."
+    ),
+)
+
+_TILELANG_ASCEND = LanguageProfile(
+    name="tilelang_ascend",
+    title="TileLang-Ascend",
+    objective="TileLang-Ascend",
+    authoring_scope="Write your TileLang-Ascend kernels and Python launch code in this repository.",
+    language_rule=(
+        "- Implement all NPU computation in your own TileLang kernels using `@tilelang.jit` "
+        "or `T.prim_func` targeting Ascend NPU. Do not call library kernels or the baseline. "
+        "Complete compilation and tuning before timed evaluation."
+    ),
+)
+
+_PYPTO = LanguageProfile(
+    name="pypto",
+    title="PyPTO",
+    objective="PyPTO",
+    authoring_scope="Write your PyPTO kernels and Python launch code in this repository.",
+    language_rule=(
+        "- Implement all NPU computation in your own PyPTO kernels targeting Ascend NPU. "
+        "Do not call library kernels or the baseline. Complete compilation before timed evaluation."
+    ),
+)
+
 LANGUAGES = MappingProxyType(
-    {lang.name: lang for lang in (_CUTE, _CUDA, _TRITON, _TILELANG, _TIRX)}
+    {
+        lang.name: lang
+        for lang in (
+            _CUTE,
+            _CUDA,
+            _TRITON,
+            _TILELANG,
+            _TIRX,
+            _ASCENDC,
+            _TRITON_ASCEND,
+            _TILELANG_ASCEND,
+            _PYPTO,
+        )
+    }
 )
 
 

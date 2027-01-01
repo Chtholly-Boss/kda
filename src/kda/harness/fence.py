@@ -14,6 +14,7 @@ granting its siblings instead, one level at a time.
 from __future__ import annotations
 
 import ctypes
+import errno
 import os
 from collections.abc import Iterable
 from pathlib import Path
@@ -22,6 +23,7 @@ _CREATE_RULESET, _ADD_RULE, _RESTRICT_SELF = 444, 445, 446
 _CREATE_RULESET_VERSION = 1
 _RULE_PATH_BENEATH = 1
 _PR_SET_NO_NEW_PRIVS = 38
+_LANDLOCK_UNSUPPORTED_ERRNOS = frozenset({errno.ENOSYS, errno.EOPNOTSUPP})
 
 _EXECUTE, _WRITE_FILE, _READ_FILE, _READ_DIR = 1, 2, 4, 8
 _REFER, _TRUNCATE = 1 << 13, 1 << 14
@@ -53,6 +55,18 @@ def _handled(abi: int) -> int:
     if abi >= 3:
         rights |= _TRUNCATE
     return rights
+
+
+def set_no_new_privs() -> None:
+    """Enable ``PR_SET_NO_NEW_PRIVS`` on the calling thread, raising on failure."""
+    libc = ctypes.CDLL(None, use_errno=True)
+    if libc.prctl(_PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0):
+        raise OSError(ctypes.get_errno(), "prctl(PR_SET_NO_NEW_PRIVS)")
+
+
+def is_landlock_unsupported(exc: BaseException) -> bool:
+    """True when ``exc`` indicates the running kernel lacks Landlock support."""
+    return isinstance(exc, OSError) and exc.errno in _LANDLOCK_UNSUPPORTED_ERRNOS
 
 
 def _below(path: Path, root: Path) -> bool:
@@ -124,8 +138,7 @@ def confine(
             allow(Path(os.path.realpath(path)), READ)
         for path in write:
             allow(Path(os.path.realpath(path)), handled)
-        if libc.prctl(_PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0):
-            raise OSError(ctypes.get_errno(), "prctl(PR_SET_NO_NEW_PRIVS)")
+        set_no_new_privs()
         if libc.syscall(_RESTRICT_SELF, ruleset, 0):
             raise OSError(ctypes.get_errno(), "landlock_restrict_self")
     finally:

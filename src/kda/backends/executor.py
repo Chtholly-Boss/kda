@@ -35,6 +35,8 @@ ARTIFACT_SKIP_DIRS: frozenset[str] = frozenset(
         ".runs",
         ".judge",
         ".nv",
+        ".ascend_cache",
+        "kernel_meta",
         ".triton",
         ".tilelang",
         ".cupy",
@@ -49,6 +51,7 @@ ARTIFACT_SKIP_DIRS: frozenset[str] = frozenset(
 _BROKER_ENV: frozenset[str] = frozenset(
     {
         "CUDA_VISIBLE_DEVICES",
+        "ASCEND_RT_VISIBLE_DEVICES",
         gpu_clocks.ENV,
         "HOME",
         "USER",

@@ -242,7 +242,7 @@ def validate_report(report) -> None:
     data = _as_dict(report)
 
     provenance = data.get("provenance") or {}
-    if provenance.get("timing_mode") not in (None, "cuda_graph", "eager"):
+    if provenance.get("timing_mode") not in (None, "cuda_graph", "npu_graph", "eager"):
         raise InvalidReport("invalid timing_mode in provenance")
     mode = data.get("scoring_mode")
     if mode not in PRIMARY_METRICS:

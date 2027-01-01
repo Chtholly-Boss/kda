@@ -69,6 +69,8 @@ from pathlib import Path
 
 import torch
 
+from .accelerator import has_accelerator, synchronize
+
 from . import size_policy as _size_policy
 from .acceptance import materialize_inputs
 from .bench_common import (
@@ -338,8 +340,8 @@ def main(argv: list[str] | None = None) -> None:
     args = parser.parse_args(argv)
     if not args.prewarm and args.candidate is None:
         parser.error("--candidate is required unless --prewarm")
-    if not torch.cuda.is_available():
-        raise RuntimeError("CUDA is required")
+    if not has_accelerator(torch):
+        raise RuntimeError("CUDA or Ascend NPU accelerator is required")
 
     config_path = _resolve_task_path(TASK_ROOT, args.config).resolve()
     task_root = config_path.parent
@@ -474,7 +476,7 @@ def main(argv: list[str] | None = None) -> None:
             for entry in entries:
                 reference(*make_inputs(entry, device))
                 baseline(*make_inputs(entry, device))
-        torch.cuda.synchronize(device)
+        synchronize(torch, device)
         return
 
     timing = _resolve_timing(config, args)

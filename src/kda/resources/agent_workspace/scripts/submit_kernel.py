@@ -33,7 +33,7 @@ import uuid
 from pathlib import Path
 from typing import Any
 
-ALLOWED_SUFFIXES = (".py", ".cuh", ".cu", ".h", ".hpp", ".cpp", ".cc", ".json")
+ALLOWED_SUFFIXES = (".py", ".cuh", ".cu", ".asc", ".h", ".hpp", ".cpp", ".cc", ".json")
 SUBCOMMANDS = frozenset({"status", "wait", "list"})
 
 

@@ -34,6 +34,8 @@ from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
+from .accelerator import device_type_of, has_accelerator, synchronize
+
 from . import accuracy
 from . import size_policy as _size_policy
 from .verify import (
@@ -222,11 +224,11 @@ def run_layered_benchmark(
     if not getattr(candidate_fn, "isolated_candidate", False):
         raise RuntimeError("candidate execution must use the isolated worker")
 
-    if timing_mode not in ("cuda_graph", "eager"):
+    if timing_mode not in ("cuda_graph", "npu_graph", "eager"):
         raise ValueError(
-            f"unknown timing mode {timing_mode!r}, expected cuda_graph or eager"
+            f"unknown timing mode {timing_mode!r}, expected cuda_graph, npu_graph or eager"
         )
-    use_cuda_graph = timing_mode == "cuda_graph"
+    use_cuda_graph = timing_mode in ("cuda_graph", "npu_graph")
     torch = common.torch
     policy = size_policy if size_policy is not None else common._default_size_policy()
     active_verifier = normalize_verifier(verifier)
@@ -250,7 +252,8 @@ def run_layered_benchmark(
     print(f"device: {device}")
     print(f"environment: {common.capture_environment(device)}")
     print(f"warmup/iters/trials: {warmup}/{iters}/{trials}")
-    print(f"CUPTI timing mode: {timing_mode}")
+    timer_label = "MSPTI" if device_type_of(device) == "npu" else "CUPTI"
+    print(f"{timer_label} timing mode: {timing_mode}")
     print()
 
     correctness_fn = baseline_fn if reference_fn is None else reference_fn
@@ -360,7 +363,7 @@ def run_layered_benchmark(
                 else:
                     ref = entry_correctness_fn(*reference_args)
                     got = candidate_fn(*candidate_args)
-            torch.cuda.synchronize(device)
+            synchronize(torch, device)
             if entry_correctness_fn is None:
                 ok, abs_err, rel_err, matched, note = True, 0.0, 0.0, 1.0, "unchecked"
             else:
@@ -579,7 +582,7 @@ def run_layered_benchmark(
                         context = (
                             common.clone_args(args) if timed_index is not None else None
                         )
-                        torch.cuda.synchronize(device)
+                        synchronize(torch, device)
                         return args, context
 
                     return timing_baseline_worker.time_batch(
@@ -963,8 +966,8 @@ def run_task(
     if args.prewarm:
         if prewarm_fn is None:
             return None
-        if not common.torch.cuda.is_available():
-            raise RuntimeError("CUDA is required")
+        if not has_accelerator(common.torch):
+            raise RuntimeError("CUDA or Ascend NPU accelerator is required")
         device = common.choose_device(args.device)
         if setup_device_fn is not None:
             setup_device_fn(device)
@@ -973,11 +976,11 @@ def run_task(
         if "size_policy" in sig.parameters:
             prewarm_kwargs["size_policy"] = policy
         prewarm_fn(device, **prewarm_kwargs)
-        common.torch.cuda.synchronize(device)
+        synchronize(common.torch, device)
         return None
 
-    if not common.torch.cuda.is_available():
-        raise RuntimeError("CUDA is required")
+    if not has_accelerator(common.torch):
+        raise RuntimeError("CUDA or Ascend NPU accelerator is required")
 
     device = common.choose_device(args.device)
     if setup_device_fn is not None:

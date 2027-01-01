@@ -21,6 +21,12 @@ import sys
 from collections.abc import Iterable
 from pathlib import Path
 
+from .harness.accelerator import (
+    detect_accelerator,
+    npu_physical_lock_key,
+    query_npu_smi_processes,
+)
+
 # One directory, shared by the broker and every judge on this host, so a card
 # locked by either is visible to the other.
 DEFAULT_LOCK_DIR = Path(os.environ.get("TMPDIR", "/tmp")) / "kda-gpu-locks"
@@ -70,22 +76,41 @@ def foreign_pids(gpu_index, container_id: str | None = None) -> list[int]:
     NVML so GPU-less hosts (tests/CI) still run — with no interference guard.
     """
     global _nvml_warned
-    try:
-        import pynvml
-
-        pynvml.nvmlInit()
+    if detect_accelerator() == "npu":
         try:
-            handle = pynvml.nvmlDeviceGetHandleByIndex(int(gpu_index))
-            pids = [p.pid for p in pynvml.nvmlDeviceGetComputeRunningProcesses(handle)]
-        finally:
-            pynvml.nvmlShutdown()
-    except Exception:  # noqa: BLE001 - NVML is optional on CPU-only hosts.
-        if not _nvml_warned:
-            _nvml_warned = True
+            pids = query_npu_smi_processes(int(gpu_index))
+        except FileNotFoundError:
+            if not _nvml_warned:
+                _nvml_warned = True
+                sys.stderr.write(
+                    "kda: npu-smi unavailable; foreign-process detection disabled\n"
+                )
+            return []
+        if pids is None:
             sys.stderr.write(
-                "kda: NVML probe unavailable; foreign-process detection disabled\n"
+                f"kda: npu-smi info failed or unparseable for NPU {gpu_index}; "
+                "treating card as occupied\n"
             )
-        return []
+            return [-1]
+    else:
+        try:
+            import pynvml
+
+            pynvml.nvmlInit()
+            try:
+                handle = pynvml.nvmlDeviceGetHandleByIndex(int(gpu_index))
+                pids = [
+                    p.pid for p in pynvml.nvmlDeviceGetComputeRunningProcesses(handle)
+                ]
+            finally:
+                pynvml.nvmlShutdown()
+        except Exception:  # noqa: BLE001 - NVML is optional on CPU-only hosts.
+            if not _nvml_warned:
+                _nvml_warned = True
+                sys.stderr.write(
+                    "kda: NVML probe unavailable; foreign-process detection disabled\n"
+                )
+            return []
 
     if container_id is None:
         return pids
@@ -105,6 +130,8 @@ def foreign_pids(gpu_index, container_id: str | None = None) -> list[int]:
 
 def card_lock_path(gpu, lock_dir: Path = DEFAULT_LOCK_DIR) -> Path:
     """The advisory lock file for one card, shared by broker and judge."""
+    if detect_accelerator() == "npu":
+        return Path(lock_dir) / f"{npu_physical_lock_key(gpu)}.lock"
     return Path(lock_dir) / f"gpu-{gpu}.lock"
 
 

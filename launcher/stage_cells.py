@@ -29,6 +29,7 @@ import subprocess
 import sys
 from pathlib import Path
 
+from kda.harness.accelerator import detect_accelerator, query_npu_smi_device_ids
 from kda.backends import ExecutorConfigError, SlurmConfig
 from kda.gpu_locks import parse_gpu_indices
 from kda.skills import (
@@ -52,7 +53,10 @@ GRACE_S = 600
 
 
 def host_gpus() -> str:
-    """Every GPU index on this host (the broker and judge lease them), or "0" without nvidia-smi."""
+    """Every accelerator index on this host (broker/judge pool), or "0" if unknown."""
+    if detect_accelerator() == "npu":
+        ids = query_npu_smi_device_ids()
+        return ",".join(str(i) for i in ids) or "0"
     try:
         out = subprocess.run(
             ["nvidia-smi", "--query-gpu=index", "--format=csv,noheader"],

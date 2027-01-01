@@ -22,6 +22,11 @@ import sys
 import time
 from pathlib import Path
 
+from ..harness.accelerator import (
+    ASCEND_VISIBLE_ENV,
+    detect_accelerator,
+    query_npu_smi_device_ids,
+)
 from ..gpu_locks import (
     DEFAULT_LOCK_DIR,
     card_lock_path,
@@ -48,7 +53,18 @@ class NoGpuAvailable(RuntimeError):
 
 
 def visible_gpu_indices(*, cuda_python: Path | None = None) -> list[int]:
-    """The GPU indices this process may use (respecting CUDA_VISIBLE_DEVICES)."""
+    """The accelerator indices this process may use (respecting visible-device env vars)."""
+    if detect_accelerator() == "npu":
+        ascend_visible = os.environ.get(ASCEND_VISIBLE_ENV)
+        if ascend_visible is not None:
+            if not ascend_visible.strip():
+                return []
+            return [
+                int(token.strip())
+                for token in ascend_visible.split(",")
+                if token.strip().isdecimal()
+            ]
+        return query_npu_smi_device_ids()
     visible = os.environ.get("CUDA_VISIBLE_DEVICES")
     if visible is not None and not visible.strip():
         return []
@@ -134,7 +150,9 @@ def gpu_uuids(gpus) -> list[str]:
 
 
 def cuda_visible_devices(gpus) -> str:
-    """Use UUIDs inside allocations/containers where CUDA can renumber devices."""
+    """Format leased device IDs for ``CUDA_VISIBLE_DEVICES`` / ``ASCEND_RT_VISIBLE_DEVICES``."""
+    if detect_accelerator() == "npu":
+        return ",".join(str(gpu) for gpu in gpus)
     container_devices = os.environ.get("NVIDIA_VISIBLE_DEVICES", "")
     uuid_visible = any(
         token.strip().startswith(("GPU-", "MIG-"))

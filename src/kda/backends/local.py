@@ -26,6 +26,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 from .. import gpu_clocks, gpu_locks
+from ..harness.accelerator import detect_accelerator, query_npu_smi_summary
 from .executor import (
     DEFAULT_EXEC_HOOKS,
     AttemptOutcome,
@@ -140,7 +141,9 @@ class LocalGpuExecutor:
 
     @staticmethod
     def _query_gpu_smi(gpu: str) -> tuple[str, str]:
-        """``(model, driver version)`` of one card, ``"unknown"`` where nvidia-smi is silent."""
+        """``(model, driver version)`` of one card, ``"unknown"`` when smi is silent."""
+        if detect_accelerator() == "npu":
+            return query_npu_smi_summary(gpu, timeout=QUERY_TIMEOUT_S)
         try:
             out = subprocess.run(
                 [
