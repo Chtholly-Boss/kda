@@ -32,6 +32,9 @@ asc950_audit = _load_module(
 sasscmp_ascend = _load_module(
     "sasscmp_ascend", SKILLS_ROOT / "ascend950-hardware" / "tools" / "sasscmp_ascend.py"
 )
+query_capi = _load_module(
+    "query_capi", SKILLS_ROOT / "ascend950-hardware" / "tools" / "query_capi.py"
+)
 analyze_msprof = _load_module(
     "analyze_msprof", SKILLS_ROOT / "ascend-kernel-profiling" / "scripts" / "analyze_msprof.py"
 )
@@ -243,6 +246,54 @@ class TestAnalyzeMsprof:
         assert rows["flashmla_cube_97pct"]["bound"] == "CUBE_BOUND"
         assert not any("L0C->GM->UB round-trip" in n for n in rows["flashmla_cube_97pct"]["notes"])
 
+    def test_missing_columns_skip_discipline(self, tmp_path: pathlib.Path):
+        # Missing scalar_ldst column must NOT misclassify as SCALAR_ALU_BOUND
+        p1 = tmp_path / "no_ldst.csv"
+        p1.write_text(
+            "Name,Duration(us),aiv_scalar_ratio\nscalar_only,40.0,0.88\n",
+            encoding="utf-8",
+        )
+        r1 = analyze_msprof.analyze_csv(p1)[0]
+        assert r1["bound"] == "SCALAR_BOUND"
+        assert any("SCALARLDST column absent" in n for n in r1["notes"])
+
+        # Missing all pipe columns reports NO_PIPE_METRICS
+        p2 = tmp_path / "no_pipes.csv"
+        p2.write_text("Name,Duration(us)\nbare_op,12.5\n", encoding="utf-8")
+        r2 = analyze_msprof.analyze_csv(p2)[0]
+        assert r2["bound"] == "NO_PIPE_METRICS"
+
+
+class TestQueryCapi:
+    def test_parses_multiline_filters_type_and_skips_deprecated(self, tmp_path: pathlib.Path):
+        hdr = tmp_path / "cube_datamove.h"
+        hdr.write_text(
+            """
+            ASC_DEPRECATED(9.2.0, "2027/09/07", new_api)
+            __aicore__ inline void asc_copy_l0c2ub(
+                __ubuf__ bfloat16_t* dst, __cc__ float* src, uint16_t n);
+
+            __aicore__ inline void asc_copy_l0c2ub(
+                __ubuf__ bfloat16_t* dst, __cc__ float* src, uint16_t n_size, uint16_t m_size);
+
+            __aicore__ inline void asc_copy_l0c2ub(
+                __ubuf__ float* dst, __cc__ float* src, uint16_t n_size, uint16_t m_size);
+            """,
+            encoding="utf-8",
+        )
+        hits = query_capi.query_headers(
+            tmp_path, ["asc_copy_l0c2ub"], type_filter="bfloat16_t", exact=True
+        )
+        assert len(hits) == 1
+        assert "uint16_t m_size" in str(hits[0]["declaration"])
+        assert hits[0]["deprecated"] is False
+
+        all_hits = query_capi.query_headers(
+            tmp_path, ["asc_copy_l0c2ub"], type_filter="bfloat16_t", include_deprecated=True
+        )
+        assert len(all_hits) == 2
+        assert query_capi.main(["--inc-dir", str(tmp_path), "asc_copy_l0c2ub", "--type", "float"]) == 0
+
 
 class TestAscend950SkillLayout:
     def test_required_skill_files_exist(self):
@@ -256,6 +307,7 @@ class TestAscend950SkillLayout:
             hw / "reference" / "microarch-model.md",
             hw / "scripts" / "device_probe.py",
             hw / "tools" / "asc950_audit.py",
+            hw / "tools" / "query_capi.py",
             hw / "tools" / "sasscmp_ascend.py",
             hw / "tools" / "README.md",
             prof / "SKILL.md",
@@ -266,9 +318,9 @@ class TestAscend950SkillLayout:
             assert rel.is_file(), f"missing expected skill file: {rel}"
 
         skill_md = (hw / "SKILL.md").read_text(encoding="utf-8")
-        # Multi-SKU coverage check: must mention 28/32/36 AIC and 96 GiB / 144 GiB
-        for token in ("28", "32", "36", "96 GiB", "144 GiB", "dav-3510"):
-            assert token in skill_md, f"multi-SKU token {token!r} missing from SKILL.md"
+        # Multi-SKU & architectural invariant coverage check
+        for token in ("28", "32", "36", "96 GiB", "144 GiB", "dav-3510", "SoC_version", "3 KiB", "query_capi.py"):
+            assert token in skill_md, f"architectural token {token!r} missing from SKILL.md"
 
         intrinsics_md = (hw / "reference" / "intrinsics.md").read_text(encoding="utf-8")
         for token in ("-xnone", "DUAL_DST_SPLIT_M", "__no_simd_vf_fusion__", "QuantMode_t::NoQuant", "asc_storealign"):

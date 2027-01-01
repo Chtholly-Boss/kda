@@ -40,15 +40,16 @@ Before writing kernel code:
 - **Collection:**
   - For single-process Python / PyTorch kernels: `torch_npu.profiler.profile(activities=[NPU], experimental_config=_ExperimentalConfig(profiler_level=Level1, aic_metrics=PipeUtilization))` or `msprof --application="..." --aic-mode=task-based --aic-metrics=PipeUtilization`.
   - Run `python3 scripts/analyze_msprof.py <prof_dir_or_csv> --aic-cores <N> --freq-mhz <F>` offline (zero NPU needed) to rank kernels and classify bottlenecks.
-- **Unified bound priority (check in order):**
-  1. `MTE2 > 80%` (or max & `> 70%`) → **GM/L2 read bound** (check BIU coalescing, `gather2`, `NOTALLOC_KEEP`, `PA[10]` 4K/1M stride collapse, 1C:2V AIC+AIV MTE2 collision).
-  2. `CUBE / MAC > 80%` (or max & `> 70%`) → **Cube compute bound** (near hardware limit; verify SKU peak).
-  3. `VEC > 80%` → **Vector compute bound** (check UB bouncing, `8 KiB` VF I-Cache / `VLOOP`, integer 2-cycle half-rate ops, 1-slot Reduce/Pack, `asc_exp_sub`, `asc_or`).
-  4. `FIXP > 80%` → **Fixpipe bound** (enable `DUAL_DST_SPLIT_N/M` for `2×` BW, check 512 B row alignment, skip-scale via `ss_buf`).
+- **Unified bound priority (check in order; skip any branch whose CSV column is absent — never substitute coarse metrics):**
+  1. `MTE2 > 80%` (or highest across the 8 pipes & `> 70%`) → **GM/L2 read bound** (check BIU coalescing, `gather2`, batched metadata DataCache loads, `NOTALLOC_KEEP`, `PA[10]` 4K/1M stride collapse, 1C:2V AIC+AIV MTE2 collision).
+  2. `CUBE / MAC > 80%` (or highest & `> 70%`) → **Cube compute bound** (near hardware limit; verify full `SoC_version` peak).
+  3. `VEC (or VEC PUSHQ) > 80%` → **Vector compute bound** (check UB bouncing, `8 KiB` VF I-Cache / `VLOOP`, integer 2-cycle half-rate ops, 1-slot Reduce/Pack, `asc_exp_sub`, `asc_or`).
+  4. `FIXP > 80%` → **Fixpipe bound** (enable `DUAL_DST_SPLIT_N/M` for `2×` BW, check 512 B row alignment, skip-scale via `3 KiB __ssbuf__`).
   5. `MTE3 > 80%` → **GM/L1 write bound** (check 32B/128B sector alignment, R+W turnaround separation).
-  6. `SCALAR / SCALARLDST > 80%` → **Sub-classify carefully!**
-     - `SCALAR ≥ 80%` & `SCALARLDST < SCALAR`: scalar ALU bound → hoist index math (`FastDivMod`) or push to SIMD VF.
-     - `SCALARLDST ≥ 95%` or `> SCALAR`: scalar load/store bound → **do NOT precompute into structs** (that shifts ALU onto scalar loads and regresses cycles! Case 4); enable `asc_set_ctrl(1ull << 49)` and batch metadata loads.
+  6. `SCALAR / SCALARLDST > 80%` → **Sub-classify before touching scalar code!**
+     - `SCALAR ≥ 80%` & `SCALARLDST < SCALAR`: **Scalar ALU bound** → hoist loop invariants, use pow2 bit ops / `FastDivMod`, or move work into SIMD VF.
+     - `SCALARLDST ≥ 95%` or `SCALARLDST > SCALAR`: **Scalar load/store bound** → remove lazy-init guards, capture `this->member` into local `const`s, enable `asc_set_ctrl(1ull << 49)`, and batch metadata reads. **Do NOT hoist precomputed fields into member structs** — that shifts ALU pressure onto saturated `SCALARLDST` and regresses cycles! (Case 4.)
+  7. **No single pipe bound (all pipes low):** Inspect launch-header overhead (forward compact `CVSharedParams` from AIV to AIC via `3 KiB __ssbuf__` instead of copying full `TilingData` on AIC), inter-core sync stalls, I-Cache misses, or core under-subscription.
 - **Hidden anti-patterns to check even when pipes look busy:**
   - **GM round-trip:** `AIC_FIXPIPE_L0C_TO_OUT` + `AIV_MTE2_OUT_TO_UB` moving matching bytes → replace with direct `L0C → UB` Fixpipe (`406 GB/s` dual-dst).
   - **Core / NUMA skew:** Query `--aic-mode=sample-based` (`aicore.db` `AICoreOriginalData.task_cyc`) and compare `max` vs `avg` and first-half vs second-half cores (~6%+ gap signals tail-wave or L2-slice imbalance → dynamic work claiming or `quad28` quadrant balancing).

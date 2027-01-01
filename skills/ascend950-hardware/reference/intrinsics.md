@@ -1,6 +1,12 @@
-# Ascend 950 (`dav-3510`, CANN 9.3) 1C:2V C-API & SIMD VF Intrinsics Reference
+# Ascend 950 (`dav-3510`, CANN 9.3) 1C:2V C-API Quickstart & Parameter-Unit Reference
 
-Verified against CANN `9.3.0-beta.1` headers (`aarch64-linux/asc/include/c_api/asc_simd.h`, `cube_datamove.h`, `cube_compute.h`, `reg_compute/`) and live `Ascend950DT_9582` silicon smoke tests. Consult this sheet before writing `.asc` kernels so you do not burn minutes reverse-engineering header overloads or parameter units.
+Verified against CANN `9.3.0-beta.1` headers (`aarch64-linux/asc/include/c_api/asc_simd.h`) and live `Ascend950DT_9582` silicon smoke tests.
+
+> **Version-drift rule:** C-API overloads and deprecation tags change across CANN minor releases. Do **not** guess or memorize function prototypes — query the installed headers on your machine directly with:
+> ```bash
+> python3 ../tools/query_capi.py asc_copy_l0c2ub asc_copy_gm2l1_nd2nz asc_reduce_max --type bfloat16_t
+> ```
+> Use this sheet for what headers do **not** tell you cleanly: build/link command flags, parameter unit traps (bytes vs elements vs 32B blocks vs fractals), `DUAL_DST_SPLIT_M` offset conventions, `-Ofast` compiler hazards, and a live-verified minimal 1C:2V skeleton.
 
 ## 1. Headers & Minimal `bisheng -xasc` Shared-Library Build
 

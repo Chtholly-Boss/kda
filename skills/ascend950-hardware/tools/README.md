@@ -6,6 +6,7 @@ All tools are single-file Python 3.10+ stdlib CLIs (**zero NPU required**). Exit
 
 | Question | Tool | Usage |
 |---|---|---|
+| What is the exact verbatim overload in this machine's CANN headers? | `query_capi.py` | `python3 tools/query_capi.py asc_copy_l0c2ub asc_reduce_max --type bfloat16_t` |
 | Are there silent 0-byte API traps, I$ overflows, SIMT RF/wave cliffs, or multi-SKU hardcodes? | `asc950_audit.py` | `python3 tools/asc950_audit.py kernel.sass kernel.cpp --strict` |
 | Did my edit change the compiled `elf64-hiipu` SASS schedule or code size? | `sasscmp_ascend.py` | `python3 tools/sasscmp_ascend.py base.sass new.sass` |
 

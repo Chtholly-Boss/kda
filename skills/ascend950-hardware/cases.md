@@ -2,12 +2,13 @@
 
 When to read: a rule, contract, or pitfall in `SKILL.md` needs its measurement setup, incident proof, or counterexample. Every entry here was verified on live silicon (`Ascend950DT_9582`, CANN `9.3.0-beta.1`, or `950PR_957c`/`9589`, CANN `9.2`), or proven in `FlashMLA` / `DeepGEMM-Ascend` production builds.
 
-## 1. Hardcoded core-count SKU breakage (multi-SKU hazard)
-- **Observed SKU diversity (CANN 9.3 `platform_config/Ascend950*.ini` + live clusters):**
-  - `950DT_9571/72/75/76`: `28 AIC / 56 AIV`, `1650 MHz`, `128 MiB` L2 (`9573/74/77/78`: `112 MiB` L2).
-  - `950DT_9582` (`ascend-node-05-21`): `32 AIC / 64 AIV`, `1650 MHz`, `128 MiB` L2, `96 GiB` HiZQ 2.0 (`98,304 MiB` total).
-  - `950DT_9591/92/95/96/95A1/95A2` (e.g. `hisi-950DT` `147,456 MiB` = `144 GiB` tier): `36 AIC / 72 AIV`, `1800 MHz`, `128 MiB` L2.
-  - `950PR_*`: same `28 / 32 / 36` core tiers & identical on-chip SRAM, but `1.4–1.6 TB/s` memory vs `~4.0 TB/s` on 950DT.
+## 1. Hardcoded core-count SKU breakage & orthogonal SKU axes (multi-SKU hazard)
+- **Full CANN `platform_config/Ascend950*.ini` orthogonal matrix (core tier × memory/L2/BW tier):**
+  - **DT 28 AIC / 56 AIV (`1,650 MHz`):** `9571` (144G / 128M L2 / `ddr_rate` 80), `9572` (96G / 128M / 80), `9573` (126G / 112M / 70), `9574` (84G / 112M / 70), `9575` (96G / 128M / 61), `9576` (64G / 128M / 61), `9577` (84G / 112M / 54), `9578` (56G / 112M / 54).
+  - **DT 32 AIC / 64 AIV (`1,650 MHz`):** `9581` (144G / 128M / 80), `9582` (96G / 128M / 80 — *calibrated on `ascend-node-05-21`*), `9583` (126G / 112M / 70), `9584` (84G / 112M / 70), `9585` (96G / 128M / 61), `9586` (64G / 128M / 61), `9587` (84G / 112M / 54), `9588` (56G / 112M / 54).
+  - **DT 36 AIC / 72 AIV (`1,800 MHz`):** `9591`/`95A1` (144G / 128M / 80), `9592`/`95A2` (96G / 128M / 80), `9595` (96G / 128M / 61), `9596` (64G / 128M / 61).
+  - **PR 28 / 32 / 36 (`1.4–1.6 TB/s`, `ddr_rate` 23–31):** `9579/7b/7c/7d` (28C: 128/112/84/96G, rates 31/27/27/23), `9589/8b` (32C: 128/112G, rates 31/27), `9599` (36C @ `1,800 MHz`: 128G, rate 31).
+- **Disambiguation:** Both `144 GiB` and `96 GiB` exist in **all three** core tiers (`28 / 32 / 36` AIC) — never infer core count from HBM capacity or matmul throughput. Key config queries by full `SoC_version` (e.g. `Ascend950DT_9582`), not `Short_SoC_version` (all return `Ascend950`), and do not treat `ddr_rate` as bytes/sec.
 - **Incident:** Production kernels that bake `static constexpr uint32_t GRID_SHAPE = 32` and assert `num_sm == 32` (as in `FlashMLA` `config.h` and `DeepGEMM-Ascend` MegaMoE/MegaMHC) abort immediately on 28-core and 36-core SKUs. Always query `torch.npu.get_device_properties(0)` (`cube_core_num`, `vector_core_num`, `L2_cache_size`, `total_memory`) or `PlatformAscendC::GetCoreNumAic()` at runtime.
 
 ## 2. I-Cache split (`32 KiB` AIC / `16 KiB` AIV / `8 KiB` SIMD VF)

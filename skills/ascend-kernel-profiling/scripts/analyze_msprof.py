@@ -5,9 +5,10 @@
 """CPU-only analyzer for Ascend msprof / torch_npu.profiler kernel_details.csv & op_summary.csv.
 
 Aggregates per-kernel duration and AIC/AIV pipe utilizations, classifies the
-dominant bottleneck using Ascend 950's unified bound priority (including SCALAR vs
-SCALARLDST sub-classification and GM round-trip detection), and optionally
-computes TFLOPS / % of SKU peak.
+dominant bottleneck using Ascend 950's unified bound priority (strictly skipping
+branches whose CSV columns are absent, sub-classifying SCALAR vs SCALARLDST,
+and flagging GM round-trips / BIU read-port contention), and optionally computes
+TFLOPS / % of SKU peak.
 """
 
 from __future__ import annotations
@@ -21,76 +22,107 @@ import statistics
 import sys
 
 
-def _f(row: dict[str, str], *keys: str) -> float:
+def _opt_f(row: dict[str, str], *keys: str) -> float | None:
     for k in keys:
-        raw = row.get(k, "").strip()
+        if k not in row:
+            continue
+        raw = (row.get(k) or "").strip()
         if raw and raw.upper() != "N/A":
             try:
                 return float(raw)
             except ValueError:
                 pass
-    return 0.0
+    return None
 
 
-def classify_bound(pipes: dict[str, float]) -> tuple[str, list[str]]:
+def _mean_present(rows: list[dict[str, str]], *keys: str) -> float | None:
+    vals = [v for r in rows if (v := _opt_f(r, *keys)) is not None]
+    return statistics.fmean(vals) if vals else None
+
+
+def _max_present(*vals: float | None) -> float | None:
+    present = [v for v in vals if v is not None]
+    return max(present) if present else None
+
+
+def classify_bound(pipes: dict[str, float | None]) -> tuple[str, list[str]]:
     notes: list[str] = []
-    mte2 = max(pipes["aic_mte2"], pipes["aiv_mte2"])
-    cube = pipes["aic_mac"]
-    vec = pipes["aiv_vec"]
-    fixp = pipes["aic_fixpipe"]
-    mte3 = max(pipes["aic_mte3"], pipes["aiv_mte3"])
-    scalar = max(pipes["aic_scalar"], pipes["aiv_scalar"])
-    scalar_ldst = max(pipes["aic_scalar_ldst"], pipes["aiv_scalar_ldst"])
+    mte2 = _max_present(pipes.get("aic_mte2"), pipes.get("aiv_mte2"))
+    cube = pipes.get("aic_mac")
+    vec = pipes.get("aiv_vec")
+    fixp = pipes.get("aic_fixpipe")
+    mte3 = _max_present(pipes.get("aic_mte3"), pipes.get("aiv_mte3"))
+    scalar = _max_present(pipes.get("aic_scalar"), pipes.get("aiv_scalar"))
+    scalar_ldst = _max_present(pipes.get("aic_scalar_ldst"), pipes.get("aiv_scalar_ldst"))
 
     candidates = [
-        ("MTE2_BOUND", mte2),
-        ("CUBE_BOUND", cube),
-        ("VEC_BOUND", vec),
-        ("FIXPIPE_BOUND", fixp),
-        ("MTE3_BOUND", mte3),
-        ("SCALAR_BOUND", scalar),
+        (name, val)
+        for name, val in (
+            ("MTE2_BOUND", mte2),
+            ("CUBE_BOUND", cube),
+            ("VEC_BOUND", vec),
+            ("FIXPIPE_BOUND", fixp),
+            ("MTE3_BOUND", mte3),
+            ("SCALAR_BOUND", scalar),
+        )
+        if val is not None
     ]
-    top_name, top_val = max(candidates, key=lambda kv: kv[1])
+    if not candidates and scalar_ldst is None:
+        return "NO_PIPE_METRICS", [
+            "No AIC/AIV PipeUtilization columns present in CSV (collect with aic_metrics=PipeUtilization)"
+        ]
+
+    top_name, top_val = max(candidates, key=lambda kv: kv[1]) if candidates else ("", 0.0)
 
     bound = "BALANCED_OR_LATENCY_BOUND"
-    if cube >= 0.85 and cube >= mte2:
+    if cube is not None and cube >= 0.85 and (mte2 is None or cube >= mte2):
         bound = "CUBE_BOUND"
-    elif mte2 > 0.80 or (top_name == "MTE2_BOUND" and mte2 > 0.70):
+    elif mte2 is not None and (mte2 > 0.80 or (top_name == "MTE2_BOUND" and mte2 > 0.70)):
         bound = "MTE2_BOUND"
-    elif cube > 0.80 or (top_name == "CUBE_BOUND" and cube > 0.70):
+    elif cube is not None and (cube > 0.80 or (top_name == "CUBE_BOUND" and cube > 0.70)):
         bound = "CUBE_BOUND"
-    elif vec > 0.80:
+    elif vec is not None and vec > 0.80:
         bound = "VEC_BOUND"
-    elif fixp > 0.80:
+    elif fixp is not None and fixp > 0.80:
         bound = "FIXPIPE_BOUND"
-    elif mte3 > 0.80:
+    elif mte3 is not None and mte3 > 0.80:
         bound = "MTE3_BOUND"
-    elif scalar > 0.80 or scalar_ldst > 0.80:
-        if scalar_ldst >= 0.95 or (scalar_ldst > 0 and scalar_ldst > scalar):
+    elif (scalar is not None and scalar > 0.80) or (scalar_ldst is not None and scalar_ldst > 0.80):
+        if scalar_ldst is None:
+            bound = "SCALAR_BOUND"
+            notes.append(
+                "SCALARLDST column absent: collect aic/aiv_scalar_ldst_ratio before hoisting precomputed member fields"
+            )
+        elif scalar_ldst >= 0.95 or (scalar is None or scalar_ldst > scalar):
             bound = "SCALARLDST_BOUND"
             notes.append(
-                "Scalar load/store saturated: reduce scalar loads (do NOT hoist ALU into precomputed structs); check asc_set_ctrl(1ull<<49)"
+                "Scalar load/store saturated: remove lazy-init guards, capture this->member into local consts, enable asc_set_ctrl(1ull<<49), and do NOT hoist precomputed structs"
             )
         else:
             bound = "SCALAR_ALU_BOUND"
-            notes.append("Scalar ALU saturated: hoist index math (FastDivMod) or push into SIMD VF")
+            notes.append("Scalar ALU saturated: hoist loop invariants (FastDivMod / pow2 ops) or push into SIMD VF")
 
-    if pipes["aic_mte2"] > 0.25 and pipes["aiv_mte2"] > 0.25:
+    aic_mte2 = pipes.get("aic_mte2")
+    aiv_mte2 = pipes.get("aiv_mte2")
+    if aic_mte2 is not None and aiv_mte2 is not None and aic_mte2 > 0.25 and aiv_mte2 > 0.25:
         notes.append(
             "Both AIC and AIV MTE2 active: verify BIU read-port staggering (shared 165 GB/s port -> up to 2.99x AIC stall)"
         )
     if (
-        pipes["aic_fixpipe"] > 0.20
-        and pipes["aiv_mte2"] > 0.20
-        and pipes["aiv_vec"] > 0.10
-        and cube < 0.80
+        fixp is not None
+        and aiv_mte2 is not None
+        and vec is not None
+        and fixp > 0.20
+        and aiv_mte2 > 0.20
+        and vec > 0.10
+        and (cube is None or cube < 0.80)
     ):
         notes.append(
             "Check for L0C->GM->UB round-trip: if AIV reads AIC output back from GM, switch to direct Fixpipe L0C->UB (DUAL_DST 406 GB/s)"
         )
-    if top_val < 0.35:
+    if candidates and top_val < 0.35 and (scalar_ldst is None or scalar_ldst < 0.35):
         notes.append(
-            "All pipes <35%: likely launch/sync/wave-tail/I-Cache bound (check 16 KiB AIV / 8 KiB VF I$ and per-core skew)"
+            "All pipes <35%: likely launch-header/sync/wave-tail/I-Cache bound (check 3 KiB __ssbuf__ CVSharedParams forwarding, 16 KiB AIV / 8 KiB VF I$, and core skew)"
         )
     return bound, notes
 
@@ -118,25 +150,24 @@ def analyze_csv(path: pathlib.Path, *, filter_substr: str = "", flops: float = 0
 
     summary: list[dict] = []
     for name, rows in groups.items():
-        durs = [_f(r, "Duration(us)", "Task Duration(us)") for r in rows]
-        durs = [d for d in durs if d > 0]
+        durs = [d for r in rows if (d := _opt_f(r, "Duration(us)", "Task Duration(us)")) is not None and d > 0]
         if not durs:
             continue
         med_us = statistics.median(durs)
         spread = (max(durs) - min(durs)) / med_us if len(durs) > 1 and med_us > 0 else 0.0
-        pipes = {
-            "aic_mac": statistics.fmean(_f(r, "aic_mac_ratio", "aic_cube_ratio") for r in rows),
-            "aic_scalar": statistics.fmean(_f(r, "aic_scalar_ratio") for r in rows),
-            "aic_scalar_ldst": statistics.fmean(_f(r, "aic_scalar_ldst_ratio") for r in rows),
-            "aic_mte1": statistics.fmean(_f(r, "aic_mte1_ratio") for r in rows),
-            "aic_mte2": statistics.fmean(_f(r, "aic_mte2_ratio") for r in rows),
-            "aic_mte3": statistics.fmean(_f(r, "aic_mte3_ratio") for r in rows),
-            "aic_fixpipe": statistics.fmean(_f(r, "aic_fixpipe_ratio") for r in rows),
-            "aiv_vec": statistics.fmean(_f(r, "aiv_vec_ratio") for r in rows),
-            "aiv_scalar": statistics.fmean(_f(r, "aiv_scalar_ratio") for r in rows),
-            "aiv_scalar_ldst": statistics.fmean(_f(r, "aiv_scalar_ldst_ratio") for r in rows),
-            "aiv_mte2": statistics.fmean(_f(r, "aiv_mte2_ratio") for r in rows),
-            "aiv_mte3": statistics.fmean(_f(r, "aiv_mte3_ratio") for r in rows),
+        pipes: dict[str, float | None] = {
+            "aic_mac": _mean_present(rows, "aic_mac_ratio", "aic_cube_ratio"),
+            "aic_scalar": _mean_present(rows, "aic_scalar_ratio"),
+            "aic_scalar_ldst": _mean_present(rows, "aic_scalar_ldst_ratio"),
+            "aic_mte1": _mean_present(rows, "aic_mte1_ratio"),
+            "aic_mte2": _mean_present(rows, "aic_mte2_ratio"),
+            "aic_mte3": _mean_present(rows, "aic_mte3_ratio"),
+            "aic_fixpipe": _mean_present(rows, "aic_fixpipe_ratio"),
+            "aiv_vec": _mean_present(rows, "aiv_vec_ratio", "aiv_vec_pushq_ratio"),
+            "aiv_scalar": _mean_present(rows, "aiv_scalar_ratio"),
+            "aiv_scalar_ldst": _mean_present(rows, "aiv_scalar_ldst_ratio"),
+            "aiv_mte2": _mean_present(rows, "aiv_mte2_ratio"),
+            "aiv_mte3": _mean_present(rows, "aiv_mte3_ratio"),
         }
         bound, notes = classify_bound(pipes)
         if spread > 0.10:
@@ -148,7 +179,7 @@ def analyze_csv(path: pathlib.Path, *, filter_substr: str = "", flops: float = 0
             "total_us": round(sum(durs), 2),
             "spread_pct": round(spread * 100, 1),
             "bound": bound,
-            "pipes": {k: round(v, 4) for k, v in pipes.items() if v > 0},
+            "pipes": {k: round(v, 4) for k, v in pipes.items() if v is not None and v > 0},
             "notes": notes,
         }
         if flops > 0 and med_us > 0:
