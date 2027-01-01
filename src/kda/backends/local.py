@@ -26,7 +26,12 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 from .. import gpu_clocks, gpu_locks
-from ..harness.accelerator import detect_accelerator, query_npu_smi_summary
+from ..harness.accelerator import (
+    NpuMappingError,
+    detect_accelerator,
+    query_npu_smi_mapping,
+    query_npu_smi_summary,
+)
 from .executor import (
     DEFAULT_EXEC_HOOKS,
     AttemptOutcome,
@@ -311,12 +316,35 @@ class LocalGpuExecutor:
     ) -> tuple[str, ...] | None:
         if len(self._free) < count:
             return None
+        is_npu = detect_accelerator() == "npu"
+        npu_mapping = None
+        if is_npu:
+            try:
+                npu_mapping = await self._offload(
+                    functools.partial(query_npu_smi_mapping, strict=True)
+                )
+            except FileNotFoundError:
+                npu_mapping = None
+            except NpuMappingError as exc:
+                sys.stderr.write(f"kda: {exc}; skipping NPU lease attempt\n")
+                return None
         acquired: list[str] = []
         try:
             for gpu in [g for g in self._pool if g in self._free]:
-                occupied = await self._offload(gpu_locks.foreign_pids, gpu)
+                if is_npu and npu_mapping is not None:
+                    occupied = await self._offload(
+                        functools.partial(
+                            gpu_locks.foreign_pids, gpu, npu_mapping=npu_mapping
+                        )
+                    )
+                else:
+                    occupied = await self._offload(gpu_locks.foreign_pids, gpu)
                 lock_fd = (
-                    None if occupied else gpu_locks.try_lock_card(gpu, self._lock_dir)
+                    None
+                    if occupied
+                    else gpu_locks.try_lock_card(
+                        gpu, self._lock_dir, npu_mapping=npu_mapping
+                    )
                 )
                 if lock_fd is not None:
                     self._free.remove(gpu)

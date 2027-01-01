@@ -10,9 +10,28 @@ from the matching profile here.
 
 from __future__ import annotations
 
+from dataclasses import dataclass
 from types import MappingProxyType
 
-from .spec import LanguageProfile
+
+@dataclass(frozen=True)
+class LanguageProfile:
+    """Kernel-language text substituted into a task's TASK.md.
+
+    The document references the fields as ``{language.<field>}`` placeholders;
+    a document without placeholders renders unchanged.
+    """
+
+    name: str
+    # The title suffix, the objective phrase, the sentence after "as
+    # self-contained as possible.", and the language's rule bullet.
+    title: str
+    objective: str
+    authoring_scope: str
+    language_rule: str
+    # Optional: a section after the objective, for what a language's toolchain
+    # needs the agent to know first.
+    intro: str = ""
 
 _CUTE = LanguageProfile(
     name="cute",

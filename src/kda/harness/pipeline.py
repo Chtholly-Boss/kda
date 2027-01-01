@@ -217,6 +217,7 @@ def run_layered_benchmark(
     holdout_fn: Callable[[Any, Any], dict[str, Any] | None] | None = None,
     smoke_ids: Sequence[str] | None = None,
     advisory_summary: bool = False,
+    allow_diagnostic_timer: bool = False,
 ) -> list[dict[str, Any]]:
     """Run the 4-stage progressive funnel: smoke -> public -> private -> timing."""
     from . import bench_common as common
@@ -228,7 +229,36 @@ def run_layered_benchmark(
         raise ValueError(
             f"unknown timing mode {timing_mode!r}, expected cuda_graph, npu_graph or eager"
         )
+    is_npu = device_type_of(device) == "npu"
+    if timing_mode == "cuda_graph" and is_npu:
+        timing_mode = "npu_graph"
+    elif timing_mode == "npu_graph" and not is_npu:
+        raise ValueError("timing_mode='npu_graph' requires an Ascend NPU device")
     use_cuda_graph = timing_mode in ("cuda_graph", "npu_graph")
+
+    def _assert_authoritative_timer(
+        timer: str | None, *, verifies: bool = True
+    ) -> None:
+        if allow_diagnostic_timer:
+            return
+        if not verifies or timer == "npu_event":
+            raise RuntimeError(
+                f"timer {timer or 'npu_event'!r} is diagnostic-only and cannot be "
+                "used for authoritative scoring; configure MSPTI "
+                "(KDA_NPU_TIMER=mspti)"
+            )
+
+    _assert_authoritative_timer(
+        getattr(candidate_fn, "_timer_name", None),
+        verifies=bool(getattr(candidate_fn, "verifies_kernel_launch", True)),
+    )
+    if timing_baseline_worker is not None:
+        _assert_authoritative_timer(
+            getattr(timing_baseline_worker, "_timer_name", None),
+            verifies=bool(
+                getattr(timing_baseline_worker, "verifies_kernel_launch", True)
+            ),
+        )
     torch = common.torch
     policy = size_policy if size_policy is not None else common._default_size_policy()
     active_verifier = normalize_verifier(verifier)
@@ -657,6 +687,10 @@ def run_layered_benchmark(
     if respawn_candidate:
         try:
             candidate_fn.respawn()
+            _assert_authoritative_timer(
+                getattr(candidate_fn, "_timer_name", None),
+                verifies=bool(getattr(candidate_fn, "verifies_kernel_launch", True)),
+            )
         except VerifierError:
             raise
         except Exception as exc:  # noqa: BLE001 - orphan detected across A1.
@@ -750,6 +784,10 @@ def run_layered_benchmark(
                 passed = False
                 note = f"{type(exc).__name__}: {exc}"
                 break
+            _assert_authoritative_timer(
+                timer,
+                verifies=bool(getattr(candidate_fn, "verifies_kernel_launch", True)),
+            )
             timer_name = timer_name or timer
             if base_ms is not None:
                 trial_baseline.append(base_ms)

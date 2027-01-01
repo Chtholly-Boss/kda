@@ -477,10 +477,13 @@ def _worker_main(
         if device_type_of(device_text) == "npu":
             ensure_torch_npu(torch)
         device = torch.device(device_text)
+        timer_name = "cupti"
+        verifies_kernel_launch = True
         if device.type == "cuda":
             torch.cuda.set_device(device)
             timer = _TrustedTimer(device)
             timer_name = "cupti"
+            verifies_kernel_launch = True
             estimation_calls = _CUPTI_ESTIMATION_CALLS
             timer_measure = timer.measure
             timer_reset_persisting_l2 = timer.reset_persisting_l2
@@ -491,6 +494,7 @@ def _worker_main(
             torch.npu.set_device(device)
             timer = TrustedNpuTimer(device, torch_mod=torch)
             timer_name = timer.timer_name
+            verifies_kernel_launch = timer.verifies_kernel_launch
             estimation_calls = timer.estimation_calls
             timer_measure = timer.measure
             timer_reset_persisting_l2 = timer.reset_persisting_l2
@@ -499,6 +503,7 @@ def _worker_main(
             0,
             status="ready",
             timer=timer_name,
+            verifies_kernel_launch=verifies_kernel_launch,
             estimation_calls=estimation_calls,
         )
     except BaseException as exc:  # noqa: BLE001 - candidate may raise SystemExit.
@@ -620,70 +625,70 @@ def _worker_main(
                 held_outputs = []
                 seen_output_ptrs = set()
 
+                def prepare_batch(
+                    batch_warmup=warmup,
+                    batch_iters=iters,
+                    batch_request_id=request_id,
+                    batch_estimation_calls=estimation_calls,
+                ):
+                    timer_reset_persisting_l2()
+                    timed_index = call_index - batch_estimation_calls - batch_warmup
+                    if not 0 <= timed_index < batch_iters:
+                        timed_index = None
+                    send_response(
+                        batch_request_id,
+                        status="need_input",
+                        call_index=call_index,
+                        timed_index=timed_index,
+                    )
+                    supplied = receive()
+                    if (
+                        supplied.get("request_id") != batch_request_id
+                        or supplied.get("call_index") != call_index
+                    ):
+                        raise RuntimeError("timed input response mismatch")
+                    return supplied["args"], timed_index
+
+                def invoke_prepared(prepared, candidate_run=run):
+                    call_args, _timed_index = prepared
+                    with no_grad():
+                        return candidate_run(*call_args)
+
+                def finalize_batch(
+                    prepared,
+                    result,
+                    call_wall_ms,
+                    batch_request_id=request_id,
+                    batch_held_outputs=held_outputs,
+                    batch_seen_output_ptrs=seen_output_ptrs,
+                ):
+                    nonlocal call_index
+                    _call_args, timed_index = prepared
+                    _, outputs = materialize_outputs(result, device)
+                    outputs = [output for output in outputs if output is not None]
+                    pointers = storage_pointers(outputs)
+                    if pointers & batch_seen_output_ptrs:
+                        raise RuntimeError(
+                            "SEMANTIC ERROR — candidate reused output storage "
+                            "across timed calls"
+                        )
+                    batch_seen_output_ptrs.update(pointers)
+                    batch_held_outputs.extend(outputs)
+                    send_response(
+                        batch_request_id,
+                        status="iteration_complete",
+                        call_index=call_index,
+                        timed_index=timed_index,
+                        call_wall_ms=call_wall_ms,
+                    )
+                    if timed_index is not None:
+                        batch_results.append(result)
+                    call_index += 1
+
                 if device.type == "npu":
                     # Separate input preparation from timed execution so the NPU
                     # timer flushes L2 strictly after parent input generation/IPC
                     # and measures only candidate kernel execution.
-                    def prepare_batch(
-                        batch_warmup=warmup,
-                        batch_iters=iters,
-                        batch_request_id=request_id,
-                        batch_estimation_calls=estimation_calls,
-                    ):
-                        timer_reset_persisting_l2()
-                        timed_index = call_index - batch_estimation_calls - batch_warmup
-                        if not 0 <= timed_index < batch_iters:
-                            timed_index = None
-                        send_response(
-                            batch_request_id,
-                            status="need_input",
-                            call_index=call_index,
-                            timed_index=timed_index,
-                        )
-                        supplied = receive()
-                        if (
-                            supplied.get("request_id") != batch_request_id
-                            or supplied.get("call_index") != call_index
-                        ):
-                            raise RuntimeError("timed input response mismatch")
-                        return supplied["args"], timed_index
-
-                    def invoke_prepared(prepared, candidate_run=run):
-                        call_args, _timed_index = prepared
-                        with no_grad():
-                            return candidate_run(*call_args)
-
-                    def finalize_batch(
-                        prepared,
-                        result,
-                        call_wall_ms,
-                        batch_request_id=request_id,
-                        batch_held_outputs=held_outputs,
-                        batch_seen_output_ptrs=seen_output_ptrs,
-                    ):
-                        nonlocal call_index
-                        _call_args, timed_index = prepared
-                        _, outputs = materialize_outputs(result, device)
-                        outputs = [output for output in outputs if output is not None]
-                        pointers = storage_pointers(outputs)
-                        if pointers & batch_seen_output_ptrs:
-                            raise RuntimeError(
-                                "SEMANTIC ERROR — candidate reused output storage "
-                                "across timed calls"
-                            )
-                        batch_seen_output_ptrs.update(pointers)
-                        batch_held_outputs.extend(outputs)
-                        send_response(
-                            batch_request_id,
-                            status="iteration_complete",
-                            call_index=call_index,
-                            timed_index=timed_index,
-                            call_wall_ms=call_wall_ms,
-                        )
-                        if timed_index is not None:
-                            batch_results.append(result)
-                        call_index += 1
-
                     times = timer_measure(
                         invoke_prepared,
                         warmup=warmup,
@@ -692,58 +697,13 @@ def _worker_main(
                         finalize=finalize_batch,
                     )
                 else:
-                    def invoke_batch(
-                        batch_warmup=warmup,
-                        batch_iters=iters,
-                        batch_request_id=request_id,
-                        candidate_run=run,
-                        batch_held_outputs=held_outputs,
-                        batch_seen_output_ptrs=seen_output_ptrs,
-                        batch_estimation_calls=estimation_calls,
-                    ):
-                        nonlocal call_index
-                        timer_reset_persisting_l2()
-                        timed_index = call_index - batch_estimation_calls - batch_warmup
-                        if not 0 <= timed_index < batch_iters:
-                            timed_index = None
-                        send_response(
-                            batch_request_id,
-                            status="need_input",
-                            call_index=call_index,
-                            timed_index=timed_index,
-                        )
-                        supplied = receive()
-                        if (
-                            supplied.get("request_id") != batch_request_id
-                            or supplied.get("call_index") != call_index
-                        ):
-                            raise RuntimeError("timed input response mismatch")
-                        call_args = supplied["args"]
+                    def invoke_batch():
+                        prepared = prepare_batch()
                         call_started_ns = monotonic_ns()
-                        with no_grad():
-                            result = candidate_run(*call_args)
+                        result = invoke_prepared(prepared)
                         timer_synchronize()
                         call_wall_ms = (monotonic_ns() - call_started_ns) / 1_000_000.0
-                        _, outputs = materialize_outputs(result, device)
-                        outputs = [output for output in outputs if output is not None]
-                        pointers = storage_pointers(outputs)
-                        if pointers & batch_seen_output_ptrs:
-                            raise RuntimeError(
-                                "SEMANTIC ERROR — candidate reused output storage "
-                                "across timed calls"
-                            )
-                        batch_seen_output_ptrs.update(pointers)
-                        batch_held_outputs.extend(outputs)
-                        send_response(
-                            batch_request_id,
-                            status="iteration_complete",
-                            call_index=call_index,
-                            timed_index=timed_index,
-                            call_wall_ms=call_wall_ms,
-                        )
-                        if timed_index is not None:
-                            batch_results.append(result)
-                        call_index += 1
+                        finalize_batch(prepared, result, call_wall_ms)
                         return result
 
                     times = timer_measure(
@@ -887,6 +847,9 @@ class CandidateWorker:
                 response.get("error", "candidate worker failed to start")
             )
         self._timer_name = str(response.get("timer", "cupti"))
+        self.verifies_kernel_launch = bool(
+            response.get("verifies_kernel_launch", self._timer_name != "npu_event")
+        )
         self._estimation_calls = int(
             response.get("estimation_calls", _CUPTI_ESTIMATION_CALLS)
         )

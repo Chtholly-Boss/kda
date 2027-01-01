@@ -10,22 +10,13 @@ from types import MappingProxyType
 from typing import Literal
 
 from kda.harness.size_policy import SizePolicy
+from .languages import LANGUAGES, LanguageProfile
 
 KDA_RUNTIME_IMAGE = "kda"
 
 SUPPORTED_SCHEMA_VERSION = 1
 VALID_RUNNERS = ("script", "trace")
-VALID_LANGUAGES = (
-    "cute",
-    "cuda",
-    "triton",
-    "tilelang",
-    "tirx",
-    "ascendc",
-    "triton_ascend",
-    "tilelang_ascend",
-    "pypto",
-)
+VALID_LANGUAGES = tuple(LANGUAGES)
 VALID_SCORING_MODES = ("size_policy", "hidden")
 BUILTIN_JUDGE_ONLY_PATTERNS = (
     "TASK.md",
@@ -33,26 +24,6 @@ BUILTIN_JUDGE_ONLY_PATTERNS = (
     "*_holdout.py",
     "*.hidden.jsonl",
 )
-
-
-@dataclass(frozen=True)
-class LanguageProfile:
-    """Kernel-language text substituted into a task's TASK.md.
-
-    The document references the fields as ``{language.<field>}`` placeholders;
-    a document without placeholders renders unchanged.
-    """
-
-    name: str
-    # The title suffix, the objective phrase, the sentence after "as
-    # self-contained as possible.", and the language's rule bullet.
-    title: str
-    objective: str
-    authoring_scope: str
-    language_rule: str
-    # Optional: a section after the objective, for what a language's toolchain
-    # needs the agent to know first.
-    intro: str = ""
 
 
 @dataclass(frozen=True)

@@ -55,8 +55,8 @@ progress, commit and submit to the authoritative judge via
 
 Expose `run(*inputs)` as the only kernel entry point. The judge rejects
 modules that define `prepare`. Compile during warmup and recompute outputs
-from the current input buffers on every call. The task selects CUDA Graph
-replay or eager timing for both the baseline and your submission.
+from the current input buffers on every call. The task selects CUDA Graph /
+NPU Graph replay or eager timing for both the baseline and your submission.
 
 1. Your task is a kernel that computes the correct result: it passes the
    accuracy check on the given workloads, and gives correct results for any
@@ -73,7 +73,7 @@ replay or eager timing for both the baseline and your submission.
   system and Python files) and writes only to `$HOME` and `$TMPDIR`: build there (as
   `torch.utils.cpp_extension` does by default), not into `solution/`.
 - A submission carries only the `solution/` files ending in `.py`, `.cu`, `.cuh`, `.h`,
-  `.hpp`, `.cpp`, `.cc` or `.json`; other files, such as `.so` or `.cubin`, and symlinks are
+  `.hpp`, `.cpp`, `.cc`, `.asc` or `.json`; other files, such as `.so` or `.cubin`, and symlinks are
   left out. More than 32 such files, or one over 2 MB, rejects the submission.
 - The judge builds and runs each submission afresh within the `timeout_s` of
   `dataset/task/task.toml`, and may also check it on inputs you do not see.

@@ -24,8 +24,10 @@ from pathlib import Path
 
 from ..harness.accelerator import (
     ASCEND_VISIBLE_ENV,
+    NpuMappingError,
     detect_accelerator,
     query_npu_smi_device_ids,
+    query_npu_smi_mapping,
 )
 from ..gpu_locks import (
     DEFAULT_LOCK_DIR,
@@ -191,20 +193,37 @@ def exclusive_gpus(
         visible = visible_gpu_indices(cuda_python=cuda_python)
         candidates = [gpu for gpu in candidates if gpu in visible]
     deadline = time.monotonic() + max(0.0, wait_timeout_s)
+    is_npu = detect_accelerator() == "npu"
     while len(candidates) >= gpu_count:
+        npu_mapping = None
+        mapping_failed = False
+        if is_npu:
+            try:
+                npu_mapping = query_npu_smi_mapping(strict=True)
+            except FileNotFoundError:
+                npu_mapping = None
+            except NpuMappingError as exc:
+                sys.stderr.write(f"kda: {exc}; skipping NPU lease attempt\n")
+                mapping_failed = True
         held = []
         try:
-            for gpu in candidates:
-                fd = try_lock_card(gpu, lock_dir)
-                if fd is None:
-                    continue
-                held.append((gpu, fd))
-                if occupancy(gpu):
-                    unlock_card(held.pop()[1])
-                    continue
-                if len(held) == gpu_count:
-                    yield [card for card, _fd in held]
-                    return
+            if not mapping_failed:
+                for gpu in candidates:
+                    fd = try_lock_card(gpu, lock_dir, npu_mapping=npu_mapping)
+                    if fd is None:
+                        continue
+                    held.append((gpu, fd))
+                    occupied = (
+                        foreign_pids(gpu, npu_mapping=npu_mapping)
+                        if is_npu and occupancy is foreign_pids
+                        else occupancy(gpu)
+                    )
+                    if occupied:
+                        unlock_card(held.pop()[1])
+                        continue
+                    if len(held) == gpu_count:
+                        yield [card for card, _fd in held]
+                        return
         finally:
             for _gpu, fd in held:
                 unlock_card(fd)

@@ -46,6 +46,10 @@ ASCEND_RUNTIME_ENV_KEYS: tuple[str, ...] = (
 )
 
 _NPU_LIST_ID_RE = re.compile(r"^\s*NPU\s+ID\s*:\s*(\d+)\s*$")
+_NPU_MAPPING_COL_RE = re.compile(
+    r"NPU\s+ID|Slot\s+ID|Chip\s+ID|Chip\s+Logic\s+ID|Chip\s+Phy-?ID|Chip\s+Name",
+    re.IGNORECASE,
+)
 # Matches both 950/container (`| NPU ID | Process id | ...`) and 910B/910C
 # (`| NPU     Chip | Process id | ...`) process-table headers.
 _NPU_PROC_HEADER_RE = re.compile(
@@ -53,6 +57,10 @@ _NPU_PROC_HEADER_RE = re.compile(
 )
 _NPU_NO_PROC_RE = re.compile(r"No\s+running\s+processes", re.IGNORECASE)
 _CANN_VERSION_RE = re.compile(r"^\s*version\s*=\s*(.+?)\s*$", re.IGNORECASE)
+
+
+class NpuMappingError(RuntimeError):
+    """Raised when ``npu-smi info -m`` physical-to-logical identity cannot be verified."""
 
 
 @dataclass(frozen=True)
@@ -269,26 +277,68 @@ def l2_cache_size_bytes(torch_mod: Any, device: Any) -> int | None:
 def parse_npu_smi_mapping(output: str) -> list[NpuChipInfo]:
     """Parse ``npu-smi info -m`` into physical-to-logical :class:`NpuChipInfo` rows.
 
-    Handles standard 4-column tables (``NPU ID``, ``Chip ID``, ``Chip Logic ID``,
-    ``Chip Name``) and skips non-compute rows such as MCU entries whose logic ID
-    is ``-``. Preserves multi-chip cards (same ``npu_id``, distinct ``chip_id``
-    and ``logic_id``) and remapped container IDs (e.g. physical NPU 7 -> logic 0).
+    Parses columns according to the table header so both 4-column tables
+    (``NPU ID``, ``Chip ID``, ``Chip Logic ID``, ``Chip Name`` on 910B/910C/950)
+    and 5-column 950DT tables (``NPU ID``, ``Slot ID``, ``Chip ID``,
+    ``Chip Phy-ID``, ``Chip Name`` without ``Chip Logic ID``) are handled
+    accurately. Skips non-compute rows such as MCU entries.
     """
     chips: list[NpuChipInfo] = []
     seen_logic: set[int] = set()
+    col_idx: dict[str, int] | None = None
     for line in output.splitlines():
+        header_cols = [
+            re.sub(r"\s+", " ", col.strip().lower()).replace("phyid", "phy-id")
+            for col in _NPU_MAPPING_COL_RE.findall(line)
+        ]
+        if "npu id" in header_cols and "chip name" in header_cols:
+            col_idx = {name: i for i, name in enumerate(header_cols)}
+            continue
+
         parts = line.split()
-        if len(parts) < 4:
-            continue
-        if not (parts[0].isdigit() and parts[1].isdigit() and parts[2].isdigit()):
-            continue
-        npu_id = int(parts[0])
-        chip_id = int(parts[1])
-        logic_id = int(parts[2])
+        if col_idx is not None:
+            npu_i = col_idx["npu id"]
+            chip_i = col_idx.get("chip id")
+            logic_i = col_idx.get("chip logic id")
+            phy_i = col_idx.get("chip phy-id")
+            name_i = col_idx["chip name"]
+            needed = max(
+                i for i in (npu_i, chip_i, logic_i, phy_i, name_i) if i is not None
+            )
+            if len(parts) <= needed:
+                continue
+            if not parts[npu_i].isdigit():
+                continue
+            if chip_i is not None and not parts[chip_i].isdigit():
+                continue
+            npu_id = int(parts[npu_i])
+            chip_id = int(parts[chip_i]) if chip_i is not None else 0
+            chip_name = " ".join(parts[name_i:]).strip()
+            if logic_i is not None:
+                if not parts[logic_i].isdigit():
+                    continue
+                logic_id = int(parts[logic_i])
+            else:
+                if chip_name.lower().startswith("mcu"):
+                    continue
+                if phy_i is not None and not parts[phy_i].isdigit():
+                    continue
+                logic_id = npu_id
+                if logic_id in seen_logic and phy_i is not None:
+                    logic_id = int(parts[phy_i])
+        else:
+            if len(parts) < 4:
+                continue
+            if not (parts[0].isdigit() and parts[1].isdigit() and parts[2].isdigit()):
+                continue
+            npu_id = int(parts[0])
+            chip_id = int(parts[1])
+            logic_id = int(parts[2])
+            chip_name = " ".join(parts[3:]).strip()
+
         if logic_id in seen_logic:
             continue
         seen_logic.add(logic_id)
-        chip_name = " ".join(parts[3:]).strip()
         chips.append(
             NpuChipInfo(
                 npu_id=npu_id,
@@ -300,8 +350,15 @@ def parse_npu_smi_mapping(output: str) -> list[NpuChipInfo]:
     return chips
 
 
-def query_npu_smi_mapping(*, timeout: int = 60) -> list[NpuChipInfo]:
-    """Return physical-to-logical chip mappings from ``npu-smi info -m``."""
+def query_npu_smi_mapping(
+    *, timeout: int = 60, strict: bool = False
+) -> list[NpuChipInfo]:
+    """Return physical-to-logical chip mappings from ``npu-smi info -m``.
+
+    When ``strict=True``, propagates :class:`FileNotFoundError` if ``npu-smi`` is
+    absent and raises :class:`NpuMappingError` on timeouts, command failures, or
+    empty/unparseable output so lease/occupancy paths never guess a fallback ID.
+    """
     try:
         done = subprocess.run(
             ["npu-smi", "info", "-m"],
@@ -310,9 +367,18 @@ def query_npu_smi_mapping(*, timeout: int = 60) -> list[NpuChipInfo]:
             text=True,
             timeout=timeout,
         )
-    except (OSError, subprocess.SubprocessError):
+    except FileNotFoundError:
+        if strict:
+            raise
         return []
-    return parse_npu_smi_mapping(done.stdout)
+    except (OSError, subprocess.SubprocessError) as exc:
+        if strict:
+            raise NpuMappingError(f"npu-smi info -m failed: {exc}") from exc
+        return []
+    chips = parse_npu_smi_mapping(done.stdout)
+    if strict and not chips:
+        raise NpuMappingError("npu-smi info -m returned no recognized NPU chips")
+    return chips
 
 
 def resolve_npu_chip(
@@ -320,13 +386,22 @@ def resolve_npu_chip(
     *,
     mapping: list[NpuChipInfo] | None = None,
     timeout: int = 60,
+    strict: bool = False,
 ) -> NpuChipInfo | None:
     """Resolve a runtime ``logic_id`` to its physical ``(npu_id, chip_id)`` row."""
     target = int(logic_id)
-    rows = query_npu_smi_mapping(timeout=timeout) if mapping is None else mapping
+    rows = (
+        query_npu_smi_mapping(timeout=timeout, strict=strict)
+        if mapping is None
+        else mapping
+    )
     for chip in rows:
         if chip.logic_id == target:
             return chip
+    if strict:
+        raise NpuMappingError(
+            f"cannot resolve NPU logic ID {target} in npu-smi info -m mapping"
+        )
     return None
 
 
@@ -335,9 +410,21 @@ def npu_physical_lock_key(
     *,
     mapping: list[NpuChipInfo] | None = None,
     timeout: int = 60,
+    strict: bool = True,
 ) -> str:
-    """Return a stable physical lock key for ``logic_id`` on Ascend hosts."""
-    chip = resolve_npu_chip(logic_id, mapping=mapping, timeout=timeout)
+    """Return a stable physical lock key for ``logic_id`` on Ascend hosts.
+
+    When ``npu-smi`` is absent on a CPU-only host, fails open to ``gpu-<logic_id>``.
+    When ``strict=True`` and ``npu-smi info -m`` fails, times out, or omits
+    ``logic_id``, raises :class:`NpuMappingError` rather than silently switching
+    to a different lock file.
+    """
+    try:
+        chip = resolve_npu_chip(
+            logic_id, mapping=mapping, timeout=timeout, strict=strict
+        )
+    except FileNotFoundError:
+        return f"gpu-{int(logic_id)}"
     if chip is not None:
         return chip.lock_key
     return f"gpu-{int(logic_id)}"
@@ -513,21 +600,30 @@ def query_npu_smi_processes(
     logic_or_npu_id: int | str,
     *,
     chip_id: int | None = None,
+    mapping: list[NpuChipInfo] | None = None,
     timeout: int = 60,
 ) -> list[int] | None:
     """Return active compute PIDs on an NPU, or ``None`` if ``npu-smi`` failed/unparseable.
 
     Raises :class:`FileNotFoundError` when ``npu-smi`` is not installed on the host.
     Resolves runtime ``logic_id`` to physical ``(npu_id, chip_id)`` via
-    ``npu-smi info -m`` when ``chip_id`` is omitted.
+    ``npu-smi info -m`` when ``chip_id`` is omitted, failing closed (returning
+    ``None``) if the mapping query fails or omits the requested logic ID.
     """
     phys_npu = int(logic_or_npu_id)
     phys_chip = chip_id
     if phys_chip is None:
-        mapped = resolve_npu_chip(phys_npu, timeout=timeout)
-        if mapped is not None:
-            phys_npu = mapped.npu_id
-            phys_chip = mapped.chip_id
+        try:
+            mapped = resolve_npu_chip(
+                phys_npu, mapping=mapping, timeout=timeout, strict=True
+            )
+        except FileNotFoundError:
+            raise
+        except NpuMappingError:
+            return None
+        assert mapped is not None
+        phys_npu = mapped.npu_id
+        phys_chip = mapped.chip_id
     try:
         done = subprocess.run(
             ["npu-smi", "info"],
@@ -675,6 +771,7 @@ __all__ = [
     "WARMUP_MIN_S",
     "AcceleratorKind",
     "NpuChipInfo",
+    "NpuMappingError",
     "backend_module",
     "current_device",
     "detect_accelerator",

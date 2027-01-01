@@ -22,6 +22,8 @@ from collections.abc import Iterable
 from pathlib import Path
 
 from .harness.accelerator import (
+    NpuChipInfo,
+    NpuMappingError,
     detect_accelerator,
     npu_physical_lock_key,
     query_npu_smi_processes,
@@ -68,7 +70,12 @@ def parse_gpu_indices(value: str) -> tuple[int, ...]:
     return normalize_gpu_indices(part.strip() for part in parts) or ()
 
 
-def foreign_pids(gpu_index, container_id: str | None = None) -> list[int]:
+def foreign_pids(
+    gpu_index,
+    container_id: str | None = None,
+    *,
+    npu_mapping: list[NpuChipInfo] | None = None,
+) -> list[int]:
     """Compute PIDs on the card, excluding our own job container.
 
     ``container_id`` (when given) drops PIDs whose cgroup names that container, so
@@ -78,7 +85,11 @@ def foreign_pids(gpu_index, container_id: str | None = None) -> list[int]:
     global _nvml_warned
     if detect_accelerator() == "npu":
         try:
-            pids = query_npu_smi_processes(int(gpu_index))
+            pids = (
+                query_npu_smi_processes(int(gpu_index), mapping=npu_mapping)
+                if npu_mapping is not None
+                else query_npu_smi_processes(int(gpu_index))
+            )
         except FileNotFoundError:
             if not _nvml_warned:
                 _nvml_warned = True
@@ -128,22 +139,38 @@ def foreign_pids(gpu_index, container_id: str | None = None) -> list[int]:
     return foreign
 
 
-def card_lock_path(gpu, lock_dir: Path = DEFAULT_LOCK_DIR) -> Path:
+def card_lock_path(
+    gpu,
+    lock_dir: Path = DEFAULT_LOCK_DIR,
+    *,
+    npu_mapping: list[NpuChipInfo] | None = None,
+) -> Path:
     """The advisory lock file for one card, shared by broker and judge."""
     if detect_accelerator() == "npu":
-        return Path(lock_dir) / f"{npu_physical_lock_key(gpu)}.lock"
+        return Path(lock_dir) / f"{npu_physical_lock_key(gpu, mapping=npu_mapping)}.lock"
     return Path(lock_dir) / f"gpu-{gpu}.lock"
 
 
-def try_lock_card(gpu, lock_dir: Path = DEFAULT_LOCK_DIR) -> int | None:
+def try_lock_card(
+    gpu,
+    lock_dir: Path = DEFAULT_LOCK_DIR,
+    *,
+    npu_mapping: list[NpuChipInfo] | None = None,
+) -> int | None:
     """Non-blocking exclusive ``flock`` on the card's lock file.
 
     Returns the held fd (release it with :func:`unlock_card`), or ``None`` if
-    another process — a judge evaluation or the broker — already holds it.
+    another process — a judge evaluation or the broker — already holds it, or if
+    an Ascend NPU's physical identity cannot be verified.
     """
     lock_dir = Path(lock_dir)
     lock_dir.mkdir(parents=True, exist_ok=True)
-    fd = os.open(card_lock_path(gpu, lock_dir), os.O_CREAT | os.O_RDWR, 0o644)
+    try:
+        path = card_lock_path(gpu, lock_dir, npu_mapping=npu_mapping)
+    except NpuMappingError as exc:
+        sys.stderr.write(f"kda: {exc}; refusing to lock unverified NPU {gpu}\n")
+        return None
+    fd = os.open(path, os.O_CREAT | os.O_RDWR, 0o644)
     try:
         fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
     except OSError:

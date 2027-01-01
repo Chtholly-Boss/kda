@@ -354,7 +354,6 @@ def test_trusted_npu_timer_mspti_spans_multi_kernel_and_rejects_zero_kernels(
 def test_eager_timer_flushes_l2_after_input_prepare_in_mspti_and_event_modes(
     monkeypatch,
 ):
-    # MSPTI mode: prepare -> flush -> invoke -> finalize
     fake_torch, emit_next, events = _make_fake_mspti_env(
         monkeypatch,
         [[(1_000_000, 1_200_000)], [(2_000_000, 3_000_000)]],
@@ -381,7 +380,6 @@ def test_eager_timer_flushes_l2_after_input_prepare_in_mspti_and_event_modes(
     assert times == pytest.approx([1.0])
     assert events == ["prepare", "flush", "invoke", "finalize"]
 
-    # Event mode: prepare -> flush -> event_start -> invoke -> event_end -> finalize
     ev_log: list[str] = []
 
     class FakeEvent:
@@ -582,47 +580,56 @@ def test_report_accepts_npu_graph_timing_mode():
         report.validate_report(rep)
 
 
-def test_landlock_fallback_only_catches_unsupported_kernel_errnos(
-    tmp_path: Path, monkeypatch
-):
+def test_landlock_fallback_only_catches_unsupported_kernel_errnos(tmp_path: Path):
     assert fence.is_landlock_unsupported(OSError(errno.ENOSYS, "not implemented"))
     assert fence.is_landlock_unsupported(OSError(errno.EOPNOTSUPP, "not supported"))
     assert not fence.is_landlock_unsupported(OSError(errno.EACCES, "denied"))
     assert not fence.is_landlock_unsupported(OSError(errno.EINVAL, "invalid"))
 
     pytest.importorskip("torch")
-    from kda.harness import candidate_worker as worker
 
-    monkeypatch.setenv("KDA_ALLOW_NO_LANDLOCK", "1")
     cand = tmp_path / "kernel.py"
     cand.write_text("def run(x): return x\n", encoding="utf-8")
     scratch = tmp_path / "scratch"
     scratch.mkdir()
 
-    # Non-ENOSYS/EOPNOTSUPP errors must still fail closed even when opted in.
-    monkeypatch.setattr(
-        fence,
-        "confine",
-        lambda **_kw: (_ for _ in ()).throw(OSError(errno.EACCES, "permission denied")),
+    # Run _confine in an isolated subprocess so HOME/TMPDIR/tempfile/sys.path
+    # mutations never leak into the pytest process.
+    probe = (
+        "import errno, os, pathlib, sys\n"
+        "os.environ['KDA_ALLOW_NO_LANDLOCK'] = '1'\n"
+        "from kda.harness import candidate_worker as worker, fence\n"
+        "cand = pathlib.Path(sys.argv[1])\n"
+        "scratch = pathlib.Path(sys.argv[2])\n"
+        "fence.confine = lambda **_kw: (_ for _ in ()).throw("
+        "OSError(errno.EACCES, 'permission denied'))\n"
+        "try:\n"
+        "    worker._confine(cand, scratch)\n"
+        "    raise AssertionError('expected EACCES')\n"
+        "except OSError as exc:\n"
+        "    assert exc.errno == errno.EACCES, exc\n"
+        "called = {'nnp': False}\n"
+        "fence.confine = lambda **_kw: (_ for _ in ()).throw("
+        "OSError(errno.ENOSYS, 'no landlock'))\n"
+        "fence.set_no_new_privs = lambda: called.__setitem__('nnp', True)\n"
+        "worker._confine(cand, scratch)\n"
+        "assert called['nnp'] is True\n"
     )
-    with pytest.raises(OSError) as excinfo:
-        worker._confine(cand, scratch)
-    assert excinfo.value.errno == errno.EACCES
-
-    # Confirmed unsupported kernel (ENOSYS) invokes fence.set_no_new_privs().
-    called = {"nnp": False}
-    monkeypatch.setattr(
-        fence,
-        "confine",
-        lambda **_kw: (_ for _ in ()).throw(OSError(errno.ENOSYS, "no landlock")),
+    src_root = str(Path(__file__).resolve().parents[2] / "src")
+    env = dict(os.environ)
+    env["PYTHONPATH"] = (
+        f"{src_root}{os.pathsep}{env['PYTHONPATH']}"
+        if env.get("PYTHONPATH")
+        else src_root
     )
-    monkeypatch.setattr(
-        fence,
-        "set_no_new_privs",
-        lambda: called.__setitem__("nnp", True),
+    done = subprocess.run(
+        [sys.executable, "-c", probe, str(cand), str(scratch)],
+        capture_output=True,
+        text=True,
+        env=env,
+        check=False,
     )
-    worker._confine(cand, scratch)
-    assert called["nnp"] is True
+    assert done.returncode == 0, done.stderr
 
 
 def test_npu_lease_clocks_and_native_executor_env(tmp_path: Path, monkeypatch):
@@ -635,16 +642,24 @@ def test_npu_lease_clocks_and_native_executor_env(tmp_path: Path, monkeypatch):
     with pytest.raises(gpu_clocks.ClockLockDenied, match="Ascend NPU"):
         gpu_clocks.lock_sm_clock(2, 1650)
 
+    chips = [
+        accelerator.NpuChipInfo(2, 0, 2, "Ascend950DT_9582"),
+        accelerator.NpuChipInfo(5, 0, 5, "Ascend950DT_9582"),
+    ]
     monkeypatch.setattr(gpu_locks, "foreign_pids", lambda *_a, **_k: [])
     monkeypatch.setattr(
         "kda.backends.local.query_npu_smi_summary",
         lambda _gpu, **_k: ("Ascend950DT_9582", "25.1.rc3"),
     )
     monkeypatch.setattr(
+        "kda.backends.local.query_npu_smi_mapping",
+        lambda **_k: chips,
+    )
+    monkeypatch.setattr(
         "kda.backends.native.query_cann_version",
         lambda **_k: "CANN 9.3.0-beta.1",
     )
-    monkeypatch.setattr(accelerator, "query_npu_smi_mapping", lambda **_k: [])
+    monkeypatch.setattr(accelerator, "query_npu_smi_mapping", lambda **_k: chips)
 
     executor = NativeExecutor(
         sys.executable,
@@ -728,3 +743,266 @@ def test_candidate_worker_time_batch_respects_zero_estimation_calls():
     assert ctx == 2
     assert values == [0.5, 1.0, 1.5]
     assert count == 4
+
+
+def test_950dt_five_column_mapping_and_idle_card_lease(tmp_path: Path, monkeypatch):
+    sample_950dt_5col = """\
+NPU ID  Slot ID  Chip ID  Chip Phy-ID  Chip Name
+0       0        0        0            Ascend950DT
+1       1        0        1            Ascend950DT
+2       2        0        2            Ascend950DT
+"""
+    sample_proc_card0_busy = """\
++---------------------------------------------------------------------------------------------------+
+| NPU ID | Process id | Process name | Process memory(MB) | Process id in container |
++========+============+==============+====================+=========================+
+| 0      | 424242     | python3      | 8192               | 424242                  |
++---------------------------------------------------------------------------------------------------+
+"""
+    chips = accelerator.parse_npu_smi_mapping(sample_950dt_5col)
+    assert [(c.npu_id, c.chip_id, c.logic_id, c.chip_name) for c in chips] == [
+        (0, 0, 0, "Ascend950DT"),
+        (1, 0, 1, "Ascend950DT"),
+        (2, 0, 2, "Ascend950DT"),
+    ]
+
+    monkeypatch.setenv("KDA_ACCELERATOR", "npu")
+    monkeypatch.delenv("ASCEND_RT_VISIBLE_DEVICES", raising=False)
+
+    def fake_run(cmd, **_kw):
+        if cmd == ["npu-smi", "info", "-m"]:
+            return subprocess.CompletedProcess(cmd, 0, stdout=sample_950dt_5col, stderr="")
+        if cmd == ["npu-smi", "info"]:
+            return subprocess.CompletedProcess(
+                cmd, 0, stdout=sample_proc_card0_busy, stderr=""
+            )
+        raise AssertionError(f"unexpected command {cmd}")
+
+    monkeypatch.setattr(accelerator.subprocess, "run", fake_run)
+    assert gpu_lease.visible_gpu_indices() == [0, 1, 2]
+    with gpu_lease.exclusive_gpus(gpu_count=1, lock_dir=tmp_path) as leased:
+        assert leased == [1]
+
+
+def test_mapping_timeout_fails_closed_and_never_switches_lock(
+    tmp_path: Path, monkeypatch
+):
+    remapped_table = """\
+NPU ID  Chip ID  Chip Logic ID  Chip Name
+7       0        0              Ascend950DT_9582
+"""
+    proc_phys7_busy = """\
++---------------------------------------------------------------------------------------------------+
+| NPU ID | Process id | Process name | Process memory(MB) | Process id in container |
++========+============+==============+====================+=========================+
+| 7      | 309111     | python3      | 4096               | 309111                  |
++---------------------------------------------------------------------------------------------------+
+"""
+    monkeypatch.setenv("KDA_ACCELERATOR", "npu")
+    timeout_mapping = {"enabled": False, "mapping_calls": 0}
+
+    def fake_run(cmd, **_kw):
+        if cmd == ["npu-smi", "info", "-m"]:
+            timeout_mapping["mapping_calls"] += 1
+            if timeout_mapping["enabled"]:
+                raise subprocess.TimeoutExpired(cmd, 60)
+            return subprocess.CompletedProcess(cmd, 0, stdout=remapped_table, stderr="")
+        if cmd == ["npu-smi", "info"]:
+            return subprocess.CompletedProcess(cmd, 0, stdout=proc_phys7_busy, stderr="")
+        raise AssertionError(f"unexpected command {cmd}")
+
+    monkeypatch.setattr(accelerator.subprocess, "run", fake_run)
+
+    # First hold the true physical lock gpu-7.lock as another process/owner.
+    held_fd = gpu_locks.try_lock_card(0, tmp_path)
+    assert held_fd is not None
+    assert (tmp_path / "gpu-7.lock").exists()
+    assert not (tmp_path / "gpu-0.lock").exists()
+    assert gpu_locks.foreign_pids(0) == [309111]
+
+    try:
+        # When npu-smi info -m times out, occupancy fails closed ([-1]), lock
+        # refuses to fall back to gpu-0.lock, and exclusive_gpus rejects.
+        timeout_mapping["enabled"] = True
+        assert gpu_locks.foreign_pids(0) == [-1]
+        assert gpu_locks.try_lock_card(0, tmp_path) is None
+        assert not (tmp_path / "gpu-0.lock").exists()
+        with pytest.raises(gpu_lease.NoGpuAvailable):
+            with gpu_lease.exclusive_gpus(gpu_indices=[0], lock_dir=tmp_path):
+                pass
+        assert not (tmp_path / "gpu-0.lock").exists()
+    finally:
+        gpu_locks.unlock_card(held_fd)
+
+    # Verify one successful lease attempt shares a single npu-smi info -m snapshot
+    # across both lock acquisition and occupancy checking.
+    timeout_mapping["enabled"] = False
+    timeout_mapping["mapping_calls"] = 0
+
+    def fake_run_idle(cmd, **_kw):
+        if cmd == ["npu-smi", "info", "-m"]:
+            timeout_mapping["mapping_calls"] += 1
+            return subprocess.CompletedProcess(cmd, 0, stdout=remapped_table, stderr="")
+        if cmd == ["npu-smi", "info"]:
+            return subprocess.CompletedProcess(
+                cmd, 0, stdout="| No running processes found in NPU 7 |", stderr=""
+            )
+        raise AssertionError(f"unexpected command {cmd}")
+
+    monkeypatch.setattr(accelerator.subprocess, "run", fake_run_idle)
+    with gpu_lease.exclusive_gpus(gpu_indices=[0], lock_dir=tmp_path) as leased:
+        assert leased == [0]
+    assert timeout_mapping["mapping_calls"] == 1
+
+
+def test_run_benchmark_rejects_npu_event_and_records_npu_graph_default(monkeypatch):
+    pytest.importorskip("torch")
+    import torch
+    from kda.harness import bench_common, pipeline
+    from kda.harness.size_policy import SizePolicy
+
+    policy = SizePolicy(all_large=True)
+
+    class _FakeNpuWorker:
+        isolated_candidate = True
+
+        def __init__(self, timer_name: str, verifies: bool):
+            self._timer_name = timer_name
+            self.verifies_kernel_launch = verifies
+
+        def __call__(self, x):
+            return x + 1
+
+        def assert_quiescent(self):
+            return None
+
+        def close(self):
+            return None
+
+        def respawn(self):
+            return None
+
+    fake_dev = SimpleNamespace(type="npu", index=0)
+    monkeypatch.setattr(bench_common, "capture_environment", lambda _d: {"device": "npu"})
+    monkeypatch.setattr(bench_common, "_emit_output_jsonl", lambda *_a, **_k: None)
+    monkeypatch.setattr(bench_common, "summarize", lambda *_a, **_k: None)
+    monkeypatch.setattr(
+        bench_common,
+        "time_fn",
+        lambda *_a, **_k: (0.2, "mspti"),
+    )
+    monkeypatch.setattr(pipeline, "synchronize", lambda *_a, **_k: None)
+
+    wl = [{"suite": "official", "id": "w1", "axes": {"M": 64}, "raw": None}]
+    mk_in = lambda _e, _d: (torch.ones(4),)
+    base = lambda x: x + 1
+
+    # 1. Authoritative scoring refuses diagnostic npu_event timer.
+    ev_worker = _FakeNpuWorker("npu_event", verifies=False)
+    with pytest.raises(RuntimeError, match="diagnostic-only"):
+        bench_common.run_benchmark(
+            name="test_op",
+            workloads=wl,
+            make_inputs=mk_in,
+            baseline_fn=base,
+            candidate_fn=ev_worker,
+            device=fake_dev,
+            warmup=0,
+            iters=1,
+            trials=1,
+            atol=1e-3,
+            rtol=1e-3,
+            required_matched_ratio=None,
+            group_axis="M",
+            size_policy=policy,
+        )
+
+    # 2. Even if a mocked worker omits verifies_kernel_launch, returning timer='npu_event'
+    # during Stage 4 is still rejected on the authoritative path.
+    sneaky_worker = _FakeNpuWorker("mspti", verifies=True)
+    monkeypatch.setattr(
+        bench_common,
+        "_time_isolated_candidate",
+        lambda **_kw: (0.1, "npu_event", (True, 0.0, 0.0, 1.0, "ok")),
+    )
+    with pytest.raises(RuntimeError, match="diagnostic-only"):
+        bench_common.run_benchmark(
+            name="test_op",
+            workloads=wl,
+            make_inputs=mk_in,
+            baseline_fn=base,
+            candidate_fn=sneaky_worker,
+            device=fake_dev,
+            warmup=0,
+            iters=1,
+            trials=1,
+            atol=1e-3,
+            rtol=1e-3,
+            required_matched_ratio=None,
+            group_axis="M",
+            size_policy=policy,
+        )
+
+    # 3. Default timing_mode='cuda_graph' resolves to 'npu_graph' on NPU devices.
+    mspti_worker = _FakeNpuWorker("mspti", verifies=True)
+    monkeypatch.setattr(
+        bench_common,
+        "_time_isolated_candidate",
+        lambda **_kw: (0.1, "mspti", (True, 0.0, 0.0, 1.0, "ok")),
+    )
+    rows = bench_common.run_benchmark(
+        name="test_op",
+        workloads=wl,
+        make_inputs=mk_in,
+        baseline_fn=base,
+        candidate_fn=mspti_worker,
+        device=fake_dev,
+        warmup=0,
+        iters=1,
+        trials=1,
+        atol=1e-3,
+        rtol=1e-3,
+        required_matched_ratio=None,
+        group_axis="M",
+        size_policy=policy,
+    )
+    assert len(rows) == 1
+    assert rows[0]["timing_mode"] == "npu_graph"
+    assert rows[0]["speedup"] == pytest.approx(2.0)
+
+    # 4. Explicit diagnostic opt-in still works when callers request it directly.
+    diag_rows = pipeline.run_layered_benchmark(
+        name="test_op",
+        workloads=wl,
+        make_inputs=mk_in,
+        baseline_fn=base,
+        candidate_fn=ev_worker,
+        device=fake_dev,
+        warmup=0,
+        iters=1,
+        trials=1,
+        atol=1e-3,
+        rtol=1e-3,
+        required_matched_ratio=None,
+        group_axis="M",
+        size_policy=policy,
+        allow_diagnostic_timer=True,
+    )
+    assert len(diag_rows) == 1
+    assert diag_rows[0]["timing_mode"] == "npu_graph"
+
+
+def test_spec_valid_languages_tracks_registry_and_workspace_docs_cover_ascend():
+    from kda.tasks import languages, spec
+
+    assert spec.VALID_LANGUAGES == tuple(languages.LANGUAGES)
+    agents_md = (
+        Path(__file__).resolve().parents[2]
+        / "src"
+        / "kda"
+        / "resources"
+        / "agent_workspace"
+        / "AGENTS.md"
+    ).read_text(encoding="utf-8")
+    assert "NPU Graph" in agents_md
+    assert ".asc" in agents_md
