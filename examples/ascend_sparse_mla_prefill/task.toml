@@ -1,0 +1,22 @@
+schema_version = 1
+name = "ascend_sparse_mla_prefill"
+pack = "ascend950_examples"
+definition = "sparse_mla_prefill_h64_d512"
+languages = ["ascendc", "triton_ascend", "tilelang_ascend", "pypto"]
+gpu_count = 1
+
+[runtime]
+default = "kda:ascend"
+
+[eval]
+runner = "script"
+entry = "eval.py"
+prewarm = false
+timeout_s = 1800
+
+[size_policy]
+axis = "M"
+large_min = 512
+
+[workspace]
+baseline = "baseline.py"
