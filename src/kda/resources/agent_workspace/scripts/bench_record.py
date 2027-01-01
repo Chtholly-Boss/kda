@@ -69,13 +69,38 @@ FIELDS = [
 
 
 def gpu_name() -> str:
-    out = subprocess.run(
-        ["nvidia-smi", "--query-gpu=name,uuid", "--format=csv,noheader"],
-        check=False,
-        capture_output=True,
-        text=True,
-    ).stdout.strip()
-    return out.splitlines()[0] if out else "unknown"
+    try:
+        from kda.harness.accelerator import (
+            detect_accelerator,
+            query_npu_smi_device_ids,
+            query_npu_smi_summary,
+        )
+
+        if detect_accelerator() == "npu":
+            vis = os.environ.get("ASCEND_RT_VISIBLE_DEVICES", "").strip()
+            first = vis.split(",")[0].strip() if vis else ""
+            if first.isdigit():
+                idx = int(first)
+            else:
+                ids = query_npu_smi_device_ids()
+                idx = ids[0] if ids else 0
+            model, driver = query_npu_smi_summary(idx)
+            if model != "unknown":
+                return f"{model} (driver {driver})" if driver != "unknown" else model
+    except Exception:  # noqa: BLE001 - fall back to direct CLI probe.
+        pass
+    try:
+        out = subprocess.run(
+            ["nvidia-smi", "--query-gpu=name,uuid", "--format=csv,noheader"],
+            check=False,
+            capture_output=True,
+            text=True,
+        ).stdout.strip()
+        if out:
+            return out.splitlines()[0]
+    except FileNotFoundError:
+        pass
+    return "unknown"
 
 
 def harness_sha() -> str:

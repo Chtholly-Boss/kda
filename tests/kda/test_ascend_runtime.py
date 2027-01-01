@@ -1006,3 +1006,39 @@ def test_spec_valid_languages_tracks_registry_and_workspace_docs_cover_ascend():
     ).read_text(encoding="utf-8")
     assert "NPU Graph" in agents_md
     assert ".asc" in agents_md
+
+
+def test_bench_record_gpu_name_works_on_npu_without_nvidia_smi(monkeypatch):
+    import importlib.util
+
+    script = (
+        Path(__file__).resolve().parents[2]
+        / "src"
+        / "kda"
+        / "resources"
+        / "agent_workspace"
+        / "scripts"
+        / "bench_record.py"
+    )
+    spec = importlib.util.spec_from_file_location("_test_bench_record", script)
+    assert spec is not None and spec.loader is not None
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+
+    monkeypatch.setenv("KDA_ACCELERATOR", "npu")
+    monkeypatch.setenv("ASCEND_RT_VISIBLE_DEVICES", "3")
+    monkeypatch.setattr(
+        accelerator,
+        "query_npu_smi_summary",
+        lambda idx, **_k: (f"Ascend950DT_9582_{idx}", "25.1.rc3"),
+    )
+    monkeypatch.setattr(
+        mod.subprocess,
+        "run",
+        lambda *_a, **_k: (_ for _ in ()).throw(FileNotFoundError("nvidia-smi")),
+    )
+    assert mod.gpu_name() == "Ascend950DT_9582_3 (driver 25.1.rc3)"
+
+    # When neither nvidia-smi nor npu-smi yields a model, returns 'unknown' instead of crashing.
+    monkeypatch.setenv("KDA_ACCELERATOR", "cuda")
+    assert mod.gpu_name() == "unknown"
