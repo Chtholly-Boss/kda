@@ -8,6 +8,7 @@ from __future__ import annotations
 import atexit
 import contextlib
 import ctypes
+import gc
 import importlib
 import importlib.metadata
 import importlib.util
@@ -510,6 +511,7 @@ def _worker_main(
                     status="ok",
                     output=metadata,
                 )
+                result = None
                 continue
             if op == "time_graph":
                 # Eager timing uses time_batch with new inputs for every call.
@@ -532,9 +534,19 @@ def _worker_main(
                         invoke()
                 torch.cuda.current_stream().wait_stream(side)
                 timer_synchronize()
-                graph = torch.cuda.CUDAGraph()
-                with torch.cuda.graph(graph):
-                    output = invoke()
+                # Release any prior op's output/IPC tensors BEFORE entering stream capture,
+                # otherwise reassigning `output = invoke()` destroys a CUDA IPC tensor during capture.
+                output = None
+                gc.collect()
+                _gc_was_enabled = gc.isenabled()
+                gc.disable()
+                try:
+                    graph = torch.cuda.CUDAGraph()
+                    with torch.cuda.graph(graph):
+                        output = invoke()
+                finally:
+                    if _gc_was_enabled:
+                        gc.enable()
                 times = timer_measure(
                     graph.replay,
                     warmup=warmup,
@@ -563,6 +575,10 @@ def _worker_main(
                     measured_ms=times,
                     output=metadata,
                 )
+                output = None
+                run_args = None
+                rebind = None
+                graph = None
                 continue
             if op == "time_batch":
                 if timer is None:
@@ -670,6 +686,9 @@ def _worker_main(
                     )
                 else:
                     send_response(request_id, status="ok")
+                batch_results.clear()
+                held_outputs.clear()
+                gc.collect()
                 continue
             raise RuntimeError(f"unsupported candidate worker operation {op!r}")
         except BaseException as exc:  # noqa: BLE001 - isolate all candidate exits.
