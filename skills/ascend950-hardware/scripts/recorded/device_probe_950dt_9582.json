@@ -1,0 +1,20 @@
+{
+  "device_count": 8,
+  "soc_name": "Ascend950DT_9582",
+  "cube_core_num": 32,
+  "vector_core_num": 64,
+  "total_memory_gib": 91.75,
+  "l2_cache_mib": 128.0,
+  "aicore_freq_mhz": "1650",
+  "hbm_capacity_mb": "98304",
+  "hbm_clock_mhz": "4000",
+  "theoretical_bf16_tflops": 432.54,
+  "theoretical_fp8_tflops": 865.08,
+  "theoretical_mxfp4_tflops": 1730.16,
+  "cann_version": "CANN 9.3.0-beta.1",
+  "driver_version": "25.1.rc3",
+  "mspti_version": "26.3.0",
+  "l2_flusher": "_AclHardwareL2Flusher",
+  "npu_graph_supported": true,
+  "ascend_rt_visible_devices": "<unset>"
+}
