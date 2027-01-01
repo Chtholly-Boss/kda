@@ -18,10 +18,10 @@ from typing import Any
 from kda.harness.size_policy import SizePolicy
 from kda.harness.workloads import workload_rows
 
+from .languages import LANGUAGES
 from .spec import (
     KDA_RUNTIME_IMAGE,
     SUPPORTED_SCHEMA_VERSION,
-    VALID_LANGUAGES,
     VALID_RUNNERS,
     VALID_SCORING_MODES,
     EvalSpec,
@@ -219,12 +219,13 @@ def load_task_toml(task_dir: Path) -> TaskSpec:
     raw_languages = data.get("languages")
     if not isinstance(raw_languages, list) or not raw_languages:
         raise ValueError(f"{toml_path}: languages must be a non-empty list")
+    valid_languages = tuple(LANGUAGES)
     languages: list[str] = []
     for lang in raw_languages:
-        if not isinstance(lang, str) or lang not in VALID_LANGUAGES:
+        if not isinstance(lang, str) or lang not in LANGUAGES:
             raise ValueError(
                 f"{toml_path}: unsupported language {lang!r} "
-                f"(valid: {', '.join(VALID_LANGUAGES)})"
+                f"(valid: {', '.join(valid_languages)})"
             )
         if lang in languages:
             raise ValueError(f"{toml_path}: duplicate language {lang!r}")

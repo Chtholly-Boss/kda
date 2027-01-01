@@ -26,7 +26,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 from .. import gpu_clocks, gpu_locks
-from ..accelerator import detect_accelerator, query_npu_smi_summary
+from ..harness.accelerator import detect_accelerator, query_npu_smi_summary
 from .executor import (
     DEFAULT_EXEC_HOOKS,
     AttemptOutcome,

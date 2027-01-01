@@ -34,7 +34,7 @@ from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
-from kda.accelerator import device_type_of, has_accelerator, synchronize
+from .accelerator import device_type_of, has_accelerator, synchronize
 
 from . import accuracy
 from . import size_policy as _size_policy

@@ -29,7 +29,7 @@ import subprocess
 import sys
 from pathlib import Path
 
-from kda.accelerator import detect_accelerator, query_npu_smi_device_ids
+from kda.harness.accelerator import detect_accelerator, query_npu_smi_device_ids
 from kda.backends import ExecutorConfigError, SlurmConfig
 from kda.gpu_locks import parse_gpu_indices
 from kda.skills import (

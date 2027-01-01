@@ -17,7 +17,7 @@ from __future__ import annotations
 import os
 import subprocess
 
-from .accelerator import detect_accelerator
+from .harness.accelerator import detect_accelerator
 
 # What a job sees when its card is locked.
 ENV = "LOCKED_GPU_CLOCK_MHZ"

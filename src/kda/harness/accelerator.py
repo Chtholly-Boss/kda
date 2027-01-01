@@ -3,8 +3,10 @@
 
 """Hardware-model-agnostic accelerator helpers for CUDA GPUs and Ascend NPUs.
 
-Every runtime query (device count, memory, L2 size, core counts, driver/toolkit
-versions, and foreign compute PIDs) is discovered dynamically at runtime without
+Lives under :mod:`kda.harness` so both Judge snapshots and staged agent
+workspaces automatically include it alongside the rest of the benchmark harness.
+Every runtime query (device topology, memory, L2 size, core counts, driver /
+toolkit versions, and foreign compute PIDs) is discovered dynamically without
 hardcoding SKU-specific constants.
 """
 
@@ -14,7 +16,9 @@ import os
 import re
 import shutil
 import subprocess
-from collections.abc import Mapping
+import time
+from collections.abc import Callable, Mapping
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Literal
 
@@ -22,6 +26,9 @@ AcceleratorKind = Literal["cuda", "npu"]
 
 CUDA_VISIBLE_ENV = "CUDA_VISIBLE_DEVICES"
 ASCEND_VISIBLE_ENV = "ASCEND_RT_VISIBLE_DEVICES"
+
+# Shared duty-cycle warmup floor used by CUDA and Ascend isolated workers.
+WARMUP_MIN_S = 0.1
 
 ASCEND_RUNTIME_ENV_KEYS: tuple[str, ...] = (
     "ASCEND_RT_VISIBLE_DEVICES",
@@ -39,9 +46,52 @@ ASCEND_RUNTIME_ENV_KEYS: tuple[str, ...] = (
 )
 
 _NPU_LIST_ID_RE = re.compile(r"^\s*NPU\s+ID\s*:\s*(\d+)\s*$")
-_NPU_PROC_HEADER_RE = re.compile(r"NPU\s+ID.*Process\s+id", re.IGNORECASE)
+# Matches both 950/container (`| NPU ID | Process id | ...`) and 910B/910C
+# (`| NPU     Chip | Process id | ...`) process-table headers.
+_NPU_PROC_HEADER_RE = re.compile(
+    r"\|\s*NPU(?:\s+ID|\s+Chip)?\b.*Process\s+id", re.IGNORECASE
+)
 _NPU_NO_PROC_RE = re.compile(r"No\s+running\s+processes", re.IGNORECASE)
 _CANN_VERSION_RE = re.compile(r"^\s*version\s*=\s*(.+?)\s*$", re.IGNORECASE)
+
+
+@dataclass(frozen=True)
+class NpuChipInfo:
+    """Physical-to-logical mapping row from ``npu-smi info -m``."""
+
+    npu_id: int
+    chip_id: int
+    logic_id: int
+    chip_name: str = ""
+
+    @property
+    def lock_key(self) -> str:
+        """Stable per-physical-chip lock name independent of container logic ID."""
+        if self.chip_id == 0:
+            return f"gpu-{self.npu_id}"
+        return f"gpu-{self.npu_id}-chip-{self.chip_id}"
+
+
+def keep_card_busy(
+    invoke: Callable[[], Any],
+    sync: Callable[[], Any],
+    seconds: float = WARMUP_MIN_S,
+    clock: Callable[[], float] = time.perf_counter,
+    sleep: Callable[[float], None] = time.sleep,
+) -> None:
+    """Run ``invoke`` for at least ``seconds``, idling after every call for as
+    long as it took, up to the deadline: back to back, a compute-bound kernel
+    would push the card into its power cap instead."""
+    deadline = clock() + seconds
+    while (began := clock()) < deadline:
+        invoke()
+        sync()
+        now = clock()
+        idle = now - began
+        if now + idle > deadline:
+            idle = deadline - now
+        if idle > 0:
+            sleep(idle)
 
 
 def device_type_of(device: Any) -> str:
@@ -67,8 +117,6 @@ def ensure_torch_npu(torch_mod: Any = None) -> bool:
             return False
     if hasattr(torch_mod, "npu"):
         return True
-    # Only attempt to import torch_npu when torch is a real installed package, not a
-    # unit-test stub module.
     if not getattr(torch_mod, "__file__", None):
         return False
     try:
@@ -218,40 +266,116 @@ def l2_cache_size_bytes(torch_mod: Any, device: Any) -> int | None:
     return None
 
 
+def parse_npu_smi_mapping(output: str) -> list[NpuChipInfo]:
+    """Parse ``npu-smi info -m`` into physical-to-logical :class:`NpuChipInfo` rows.
+
+    Handles standard 4-column tables (``NPU ID``, ``Chip ID``, ``Chip Logic ID``,
+    ``Chip Name``) and skips non-compute rows such as MCU entries whose logic ID
+    is ``-``. Preserves multi-chip cards (same ``npu_id``, distinct ``chip_id``
+    and ``logic_id``) and remapped container IDs (e.g. physical NPU 7 -> logic 0).
+    """
+    chips: list[NpuChipInfo] = []
+    seen_logic: set[int] = set()
+    for line in output.splitlines():
+        parts = line.split()
+        if len(parts) < 4:
+            continue
+        if not (parts[0].isdigit() and parts[1].isdigit() and parts[2].isdigit()):
+            continue
+        npu_id = int(parts[0])
+        chip_id = int(parts[1])
+        logic_id = int(parts[2])
+        if logic_id in seen_logic:
+            continue
+        seen_logic.add(logic_id)
+        chip_name = " ".join(parts[3:]).strip()
+        chips.append(
+            NpuChipInfo(
+                npu_id=npu_id,
+                chip_id=chip_id,
+                logic_id=logic_id,
+                chip_name=chip_name,
+            )
+        )
+    return chips
+
+
+def query_npu_smi_mapping(*, timeout: int = 60) -> list[NpuChipInfo]:
+    """Return physical-to-logical chip mappings from ``npu-smi info -m``."""
+    try:
+        done = subprocess.run(
+            ["npu-smi", "info", "-m"],
+            check=True,
+            capture_output=True,
+            text=True,
+            timeout=timeout,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return []
+    return parse_npu_smi_mapping(done.stdout)
+
+
+def resolve_npu_chip(
+    logic_id: int | str,
+    *,
+    mapping: list[NpuChipInfo] | None = None,
+    timeout: int = 60,
+) -> NpuChipInfo | None:
+    """Resolve a runtime ``logic_id`` to its physical ``(npu_id, chip_id)`` row."""
+    target = int(logic_id)
+    rows = query_npu_smi_mapping(timeout=timeout) if mapping is None else mapping
+    for chip in rows:
+        if chip.logic_id == target:
+            return chip
+    return None
+
+
+def npu_physical_lock_key(
+    logic_id: int | str,
+    *,
+    mapping: list[NpuChipInfo] | None = None,
+    timeout: int = 60,
+) -> str:
+    """Return a stable physical lock key for ``logic_id`` on Ascend hosts."""
+    chip = resolve_npu_chip(logic_id, mapping=mapping, timeout=timeout)
+    if chip is not None:
+        return chip.lock_key
+    return f"gpu-{int(logic_id)}"
+
+
 def parse_npu_smi_device_ids(output: str) -> list[int]:
-    """Parse physical NPU IDs from ``npu-smi info -l`` or ``npu-smi info -m``."""
+    """Parse runtime logical NPU IDs from ``npu-smi info -m`` or ``npu-smi info -l``.
+
+    Prefers ``Chip Logic ID`` from ``-m`` so multi-chip cards and container-remapped
+    devices keep every distinct addressable chip without collapsing by ``NPU ID``.
+    """
+    chips = parse_npu_smi_mapping(output)
+    if chips:
+        return [chip.logic_id for chip in chips]
     ids: list[int] = []
     for line in output.splitlines():
         m = _NPU_LIST_ID_RE.match(line)
         if m:
             ids.append(int(m.group(1)))
-    if ids:
-        return list(dict.fromkeys(ids))
-    # Fallback for `npu-smi info -m` table rows: `<npu_id> <slot_id> <chip_id> ...`
-    for line in output.splitlines():
-        parts = line.split()
-        if len(parts) >= 5 and parts[0].isdigit() and parts[1].isdigit() and parts[2].isdigit():
-            ids.append(int(parts[0]))
     return list(dict.fromkeys(ids))
 
 
 def query_npu_smi_device_ids(timeout: int = 60) -> list[int]:
-    """Return all NPU indices reported by ``npu-smi info -l`` (empty if unavailable)."""
-    for cmd in (["npu-smi", "info", "-l"], ["npu-smi", "info", "-m"]):
-        try:
-            done = subprocess.run(
-                cmd,
-                check=True,
-                capture_output=True,
-                text=True,
-                timeout=timeout,
-            )
-        except (OSError, subprocess.SubprocessError):
-            continue
-        ids = parse_npu_smi_device_ids(done.stdout)
-        if ids:
-            return ids
-    return []
+    """Return all runtime logical NPU IDs reported by ``npu-smi`` (empty if unavailable)."""
+    chips = query_npu_smi_mapping(timeout=timeout)
+    if chips:
+        return [chip.logic_id for chip in chips]
+    try:
+        done = subprocess.run(
+            ["npu-smi", "info", "-l"],
+            check=True,
+            capture_output=True,
+            text=True,
+            timeout=timeout,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return []
+    return parse_npu_smi_device_ids(done.stdout)
 
 
 def parse_npu_smi_kv(output: str) -> dict[str, str]:
@@ -269,17 +393,38 @@ def parse_npu_smi_kv(output: str) -> dict[str, str]:
 
 
 def query_npu_smi_kv(
-    npu_id: int | str, info_type: str, *, timeout: int = 60
+    npu_id: int | str,
+    info_type: str,
+    *,
+    chip_id: int | None = None,
+    timeout: int = 60,
 ) -> dict[str, str]:
     """Query ``npu-smi info -t <info_type>`` across single-chip and multi-chip Ascend models.
 
-    Some Ascend generations reject ``-c 0`` (e.g. Ascend 950DT) while others require it
-    (e.g. Ascend 910B/910C). Try without ``-c`` first, then retry with ``-c 0``.
+    When ``chip_id`` is omitted, resolves a runtime logic ID through
+    ``npu-smi info -m`` so container-remapped devices query their true physical
+    ``(npu_id, chip_id)``. Some Ascend generations reject ``-c 0`` (e.g. 950DT)
+    while others require it (e.g. 910B/910C).
     """
-    for extra in ((), ("-c", "0")):
+    phys_npu = int(npu_id)
+    phys_chip = chip_id
+    if phys_chip is None:
+        mapped = resolve_npu_chip(phys_npu, timeout=timeout)
+        if mapped is not None:
+            phys_npu = mapped.npu_id
+            phys_chip = mapped.chip_id
+        else:
+            phys_chip = 0
+
+    flag_attempts: tuple[tuple[str, ...], ...] = (
+        (("-c", str(phys_chip)),)
+        if phys_chip > 0
+        else ((), ("-c", "0"))
+    )
+    for extra in flag_attempts:
         try:
             done = subprocess.run(
-                ["npu-smi", "info", "-t", info_type, "-i", str(npu_id), *extra],
+                ["npu-smi", "info", "-t", info_type, "-i", str(phys_npu), *extra],
                 capture_output=True,
                 text=True,
                 timeout=timeout,
@@ -298,35 +443,52 @@ def parse_npu_smi_processes(
     output: str,
     npu_id: int | str,
     *,
+    chip_id: int | None = None,
     proc_root: Path | None = Path("/proc"),
 ) -> list[int]:
-    """Extract running compute PIDs on ``npu_id`` from ``npu-smi info`` output.
+    """Extract running compute PIDs on physical ``(npu_id, chip_id)`` from ``npu-smi info``.
 
-    Supports both 4-column tables (bare-metal / 910) and 5-column tables with a
-    ``Process id in container`` column (950 / containerized drivers). When both a
-    host PID and a container PID appear, prefers the PID visible in ``proc_root``
-    so namespace checks match the caller's ``/proc``.
+    Supports 4-column tables (910B/910C ``NPU     Chip | Process id`` and legacy
+    ``NPU ID | Process id``) and 5-column tables with a ``Process id in container``
+    column (950 / containerized drivers). Raises :class:`ValueError` when no
+    recognized process table appears so parse failures are never mistaken for an
+    idle card.
     """
-    target = str(int(npu_id))
+    target_npu = str(int(npu_id))
+    target_chip = str(int(chip_id)) if chip_id is not None else None
     in_proc_section = False
+    saw_proc_table = False
     pids: list[int] = []
     for line in output.splitlines():
         if not in_proc_section:
             if _NPU_PROC_HEADER_RE.search(line):
                 in_proc_section = True
+                saw_proc_table = True
+            elif _NPU_NO_PROC_RE.search(line):
+                saw_proc_table = True
             continue
-        if not line.startswith("|") or _NPU_NO_PROC_RE.search(line):
+        if _NPU_NO_PROC_RE.search(line):
+            saw_proc_table = True
+            continue
+        if not line.startswith("|"):
             continue
         cells = [cell.strip() for cell in line.strip().strip("|").split("|")]
         if len(cells) < 2:
             continue
-        # First column may be `<npu_id>` or `<npu_id> <chip_id>` on multi-chip boards.
         first_tokens = cells[0].split()
-        if not first_tokens or first_tokens[0] != target:
+        if not first_tokens or first_tokens[0] != target_npu:
             continue
-        # Second column holds host PID (possibly followed by spaces on older tables).
+        if (
+            target_chip is not None
+            and len(first_tokens) >= 2
+            and first_tokens[1].isdigit()
+            and first_tokens[1] != target_chip
+        ):
+            continue
         host_tokens = cells[1].split()
-        host_pid = int(host_tokens[0]) if host_tokens and host_tokens[0].isdigit() else None
+        host_pid = (
+            int(host_tokens[0]) if host_tokens and host_tokens[0].isdigit() else None
+        )
         container_pid = None
         if len(cells) >= 5:
             ctok = cells[4].split()
@@ -342,11 +504,30 @@ def parse_npu_smi_processes(
             continue
         if chosen not in pids:
             pids.append(chosen)
+    if not saw_proc_table:
+        raise ValueError("unrecognized npu-smi info process table format")
     return pids
 
 
-def query_npu_smi_processes(npu_id: int | str, *, timeout: int = 60) -> list[int]:
-    """Return active compute PIDs on ``npu_id`` via ``npu-smi info``."""
+def query_npu_smi_processes(
+    logic_or_npu_id: int | str,
+    *,
+    chip_id: int | None = None,
+    timeout: int = 60,
+) -> list[int] | None:
+    """Return active compute PIDs on an NPU, or ``None`` if ``npu-smi`` failed/unparseable.
+
+    Raises :class:`FileNotFoundError` when ``npu-smi`` is not installed on the host.
+    Resolves runtime ``logic_id`` to physical ``(npu_id, chip_id)`` via
+    ``npu-smi info -m`` when ``chip_id`` is omitted.
+    """
+    phys_npu = int(logic_or_npu_id)
+    phys_chip = chip_id
+    if phys_chip is None:
+        mapped = resolve_npu_chip(phys_npu, timeout=timeout)
+        if mapped is not None:
+            phys_npu = mapped.npu_id
+            phys_chip = mapped.chip_id
     try:
         done = subprocess.run(
             ["npu-smi", "info"],
@@ -355,16 +536,19 @@ def query_npu_smi_processes(npu_id: int | str, *, timeout: int = 60) -> list[int
             timeout=timeout,
             check=False,
         )
+    except FileNotFoundError:
+        raise
     except (OSError, subprocess.SubprocessError):
-        return []
+        return None
     if done.returncode != 0:
-        return []
-    return parse_npu_smi_processes(done.stdout, npu_id)
+        return None
+    try:
+        return parse_npu_smi_processes(done.stdout, phys_npu, chip_id=phys_chip)
+    except ValueError:
+        return None
 
 
-def query_npu_smi_summary(npu_id: int | str, *, timeout: int = 60) -> tuple[str, str]:
-    """Return ``(model, driver_version)`` for one NPU, or ``("unknown", "unknown")``."""
-    board = query_npu_smi_kv(npu_id, "board", timeout=timeout)
+def _summary_from_board(board: Mapping[str, str]) -> tuple[str, str]:
     chip = board.get("Chip Name", "").strip()
     npu_name = board.get("NPU Name", "").strip()
     if chip and npu_name and npu_name not in chip:
@@ -372,11 +556,17 @@ def query_npu_smi_summary(npu_id: int | str, *, timeout: int = 60) -> tuple[str,
     else:
         model = chip or npu_name or "unknown"
     driver = (
-        board.get("Software Version")
-        or board.get("Firmware Version")
-        or "unknown"
+        board.get("Software Version") or board.get("Firmware Version") or "unknown"
     ).strip() or "unknown"
     return model, driver
+
+
+def query_npu_smi_summary(
+    npu_id: int | str, *, chip_id: int | None = None, timeout: int = 60
+) -> tuple[str, str]:
+    """Return ``(model, driver_version)`` for one NPU, or ``("unknown", "unknown")``."""
+    board = query_npu_smi_kv(npu_id, "board", chip_id=chip_id, timeout=timeout)
+    return _summary_from_board(board)
 
 
 def query_cann_version(
@@ -412,7 +602,6 @@ def query_cann_version(
             if first:
                 return f"CANN {first}"
 
-    # Fallback: `bisheng --version`
     try:
         done = subprocess.run(
             ["bisheng", "--version"],
@@ -431,28 +620,37 @@ def query_cann_version(
     return "unknown"
 
 
-def npu_device_environment(torch_mod: Any, device: Any) -> dict[str, Any]:
+def npu_device_environment(
+    torch_mod: Any, device: Any, *, props: Any = None
+) -> dict[str, Any]:
     """Capture hardware-agnostic Ascend NPU device metadata for benchmark provenance."""
     index = getattr(device, "index", None)
     if index is None:
         index = current_device(torch_mod, device)
     visible = os.environ.get(ASCEND_VISIBLE_ENV, "").strip()
-    physical = str(index)
+    logic_id = int(index)
     if visible:
         tokens = [tok.strip() for tok in visible.split(",") if tok.strip()]
-        if 0 <= index < len(tokens):
-            physical = tokens[index]
+        if 0 <= logic_id < len(tokens) and tokens[logic_id].isdecimal():
+            logic_id = int(tokens[logic_id])
 
-    board = query_npu_smi_kv(physical, "board")
-    common = query_npu_smi_kv(physical, "common")
-    memory = query_npu_smi_kv(physical, "memory")
-    model, driver = query_npu_smi_summary(physical)
+    mapped = resolve_npu_chip(logic_id)
+    phys_npu = mapped.npu_id if mapped is not None else logic_id
+    phys_chip = mapped.chip_id if mapped is not None else 0
 
-    props = backend_module(torch_mod, device).get_device_properties(device)
+    board = query_npu_smi_kv(phys_npu, "board", chip_id=phys_chip)
+    common = query_npu_smi_kv(phys_npu, "common", chip_id=phys_chip)
+    memory = query_npu_smi_kv(phys_npu, "memory", chip_id=phys_chip)
+    model, driver = _summary_from_board(board)
+
+    if props is None:
+        props = backend_module(torch_mod, device).get_device_properties(device)
     uuid = str(getattr(props, "uuid", "") or board.get("Serial Number", "unknown"))
 
     return {
-        "npu_physical_id": physical,
+        "npu_logic_id": str(logic_id),
+        "npu_physical_id": str(phys_npu),
+        "npu_chip_id": str(phys_chip),
         "npu_uuid": uuid,
         "npu_smi_name": model,
         "driver_version": driver,
@@ -474,7 +672,9 @@ __all__ = [
     "ASCEND_RUNTIME_ENV_KEYS",
     "ASCEND_VISIBLE_ENV",
     "CUDA_VISIBLE_ENV",
+    "WARMUP_MIN_S",
     "AcceleratorKind",
+    "NpuChipInfo",
     "backend_module",
     "current_device",
     "detect_accelerator",
@@ -483,16 +683,21 @@ __all__ = [
     "graph_api",
     "has_accelerator",
     "init_device",
+    "keep_card_busy",
     "l2_cache_size_bytes",
     "npu_device_environment",
+    "npu_physical_lock_key",
     "parse_npu_smi_device_ids",
     "parse_npu_smi_kv",
+    "parse_npu_smi_mapping",
     "parse_npu_smi_processes",
     "query_cann_version",
     "query_npu_smi_device_ids",
     "query_npu_smi_kv",
+    "query_npu_smi_mapping",
     "query_npu_smi_processes",
     "query_npu_smi_summary",
+    "resolve_npu_chip",
     "set_device",
     "synchronize",
     "visible_devices_env_var",

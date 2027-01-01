@@ -38,7 +38,7 @@ from typing import Literal
 from kda.datasets import datasets_root
 
 from .. import gpu_clocks
-from ..accelerator import (
+from ..harness.accelerator import (
     ASCEND_VISIBLE_ENV,
     CUDA_VISIBLE_ENV,
     detect_accelerator,

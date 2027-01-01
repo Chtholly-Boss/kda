@@ -6,7 +6,10 @@
 from __future__ import annotations
 
 import asyncio
-import importlib
+import errno
+import importlib.util
+import os
+import subprocess
 import sys
 import types
 from pathlib import Path
@@ -14,12 +17,15 @@ from types import SimpleNamespace
 
 import pytest
 
-from kda import accelerator, gpu_clocks, gpu_locks
+from kda import gpu_clocks, gpu_locks
 from kda.backends.executor import ExecHooks, ExecRequest
 from kda.backends.native import NativeExecutor
-from kda.harness import npu_timer
-from kda.judge import gpu_lease
+from kda.harness import accelerator, fence, npu_timer
+from kda.judge import evaluator, gpu_lease, report
+from kda.judge.snapshot import task_snapshot
+from kda.tasks import Task, load_task_toml, resolve_task
 from kda.tasks.languages import LANGUAGES, get_language
+from kda.tasks.workspace import stage_task_workspace
 
 _SAMPLE_NPU_SMI_950 = """\
 +------------------------------------------------------------------------------------------------------------------+
@@ -40,13 +46,14 @@ _SAMPLE_NPU_SMI_950 = """\
 +===========================+===============+======================================================================+
 """
 
-_SAMPLE_NPU_SMI_910 = """\
-+---------------------------+---------------+----------------------------------------------------------------------+
-| NPU ID                    | Process id    | Process name       | Process memory(MB)    |
-+===========================+===============+======================================================================+
-| 0  0                      | 42100         | python3            | 1200                  |
-| 1  0                      | 42101         | python3            | 800                   |
-+===========================+===============+======================================================================+
+_SAMPLE_NPU_SMI_910B2 = """\
++---------------------------+---------------+----------------------------------------------------+
+| NPU     Chip              | Process id    | Process name             | Process memory(MB)      |
++===========================+===============+====================================================+
+| 0       0                 | 201412        | python3                  | 48120                   |
+| 0       1                 | 201499        | python3                  | 32000                   |
+| 7       0                 | 309111        | vllm                     | 61000                   |
++===========================+===============+====================================================+
 """
 
 _SAMPLE_NPU_SMI_LIST = """\
@@ -61,6 +68,19 @@ _SAMPLE_NPU_SMI_LIST = """\
 \tNPU ID                         : 3
 """
 
+_SAMPLE_NPU_SMI_MAP_CONTAINER = """\
+NPU ID                         Chip ID                        Chip Logic ID                  Chip Name
+7                              0                              0                              Ascend 910B3
+7                              1                              -                              Mcu
+"""
+
+_SAMPLE_NPU_SMI_MAP_DUAL_CHIP = """\
+NPU ID                         Chip ID                        Chip Logic ID                  Chip Name
+0                              0                              0                              Ascend 910C
+0                              1                              1                              Ascend 910C
+0                              2                              -                              Mcu
+"""
+
 _SAMPLE_BOARD = """\
 \tNPU ID                         : 0
 \tProduct Name                   : IT23HMDB_D2
@@ -71,38 +91,149 @@ _SAMPLE_BOARD = """\
 """
 
 
-def test_parse_npu_smi_device_ids_and_kv():
+def test_parse_npu_smi_device_ids_mapping_and_kv():
     assert accelerator.parse_npu_smi_device_ids(_SAMPLE_NPU_SMI_LIST) == [0, 1, 2, 3]
+    dual = accelerator.parse_npu_smi_mapping(_SAMPLE_NPU_SMI_MAP_DUAL_CHIP)
+    assert [(c.npu_id, c.chip_id, c.logic_id) for c in dual] == [
+        (0, 0, 0),
+        (0, 1, 1),
+    ]
+    assert accelerator.parse_npu_smi_device_ids(_SAMPLE_NPU_SMI_MAP_DUAL_CHIP) == [0, 1]
+
+    remapped = accelerator.parse_npu_smi_mapping(_SAMPLE_NPU_SMI_MAP_CONTAINER)
+    assert len(remapped) == 1
+    assert remapped[0].npu_id == 7
+    assert remapped[0].chip_id == 0
+    assert remapped[0].logic_id == 0
+    assert remapped[0].lock_key == "gpu-7"
+    assert dual[0].lock_key == "gpu-0"
+    assert dual[1].lock_key == "gpu-0-chip-1"
+    assert accelerator.parse_npu_smi_device_ids(_SAMPLE_NPU_SMI_MAP_CONTAINER) == [0]
+
     kv = accelerator.parse_npu_smi_kv(_SAMPLE_BOARD)
     assert kv["Chip Name"] == "Ascend950DT"
     assert kv["NPU Name"] == "9582"
     assert kv["Software Version"] == "25.1.rc3"
 
 
-def test_parse_npu_smi_processes_handles_container_and_bare_metal(tmp_path: Path):
-    # Container PID exists in proc_root -> prefer container PID 297.
+def test_parse_npu_smi_processes_handles_950_910b_and_unrecognized(tmp_path: Path):
     (tmp_path / "297").mkdir()
     assert accelerator.parse_npu_smi_processes(
         _SAMPLE_NPU_SMI_950, 0, proc_root=tmp_path
     ) == [297]
-    assert accelerator.parse_npu_smi_processes(
-        _SAMPLE_NPU_SMI_950, 1, proc_root=tmp_path
-    ) == []
+    assert (
+        accelerator.parse_npu_smi_processes(_SAMPLE_NPU_SMI_950, 1, proc_root=tmp_path)
+        == []
+    )
 
-    # Host view (container PID absent in proc_root) -> fall back to host PID 96159.
     empty_proc = tmp_path / "empty_proc"
     empty_proc.mkdir()
     assert accelerator.parse_npu_smi_processes(
         _SAMPLE_NPU_SMI_950, 0, proc_root=empty_proc
     ) == [96159]
 
-    # 4-column multi-chip Ascend 910 table.
     assert accelerator.parse_npu_smi_processes(
-        _SAMPLE_NPU_SMI_910, 0, proc_root=empty_proc
-    ) == [42100]
+        _SAMPLE_NPU_SMI_910B2, 0, chip_id=0, proc_root=empty_proc
+    ) == [201412]
     assert accelerator.parse_npu_smi_processes(
-        _SAMPLE_NPU_SMI_910, 1, proc_root=empty_proc
-    ) == [42101]
+        _SAMPLE_NPU_SMI_910B2, 0, chip_id=1, proc_root=empty_proc
+    ) == [201499]
+    assert accelerator.parse_npu_smi_processes(
+        _SAMPLE_NPU_SMI_910B2, 7, chip_id=0, proc_root=empty_proc
+    ) == [309111]
+    assert (
+        accelerator.parse_npu_smi_processes(
+            _SAMPLE_NPU_SMI_910B2, 1, chip_id=0, proc_root=empty_proc
+        )
+        == []
+    )
+
+    with pytest.raises(ValueError, match="unrecognized npu-smi info process table"):
+        accelerator.parse_npu_smi_processes("unexpected garbage output\n", 0)
+
+
+def test_physical_mapping_drives_occupancy_locks_and_logical_visibility(
+    tmp_path: Path, monkeypatch
+):
+    monkeypatch.setenv("KDA_ACCELERATOR", "npu")
+    monkeypatch.delenv("ASCEND_RT_VISIBLE_DEVICES", raising=False)
+    monkeypatch.delenv("CUDA_VISIBLE_DEVICES", raising=False)
+
+    def fake_run(cmd, **_kwargs):
+        if cmd == ["npu-smi", "info", "-m"]:
+            return SimpleNamespace(returncode=0, stdout=_SAMPLE_NPU_SMI_MAP_CONTAINER)
+        if cmd == ["npu-smi", "info"]:
+            return SimpleNamespace(returncode=0, stdout=_SAMPLE_NPU_SMI_910B2)
+        raise AssertionError(f"unexpected command: {cmd}")
+
+    monkeypatch.setattr(accelerator.subprocess, "run", fake_run)
+
+    # Logical device 0 maps to physical NPU 7, Chip 0 -> busy PID 309111, lock gpu-7.lock,
+    # while ASCEND_RT_VISIBLE_DEVICES still exports logical ID "0".
+    assert gpu_lease.visible_gpu_indices() == [0]
+    assert gpu_lease.cuda_visible_devices([0]) == "0"
+    assert gpu_locks.card_lock_path(0, tmp_path) == tmp_path / "gpu-7.lock"
+    assert gpu_locks.foreign_pids(0) == [309111]
+
+
+def test_foreign_pids_fails_closed_on_npu_smi_parse_error(monkeypatch):
+    monkeypatch.setenv("KDA_ACCELERATOR", "npu")
+    monkeypatch.setattr(
+        gpu_locks, "query_npu_smi_processes", lambda _gpu: None
+    )
+    assert gpu_locks.foreign_pids(0) == [-1]
+    assert gpu_locks.foreign_pids(0, container_id="some-container") == [-1]
+
+
+def test_npu_device_environment_queries_board_once_and_reuses_props(monkeypatch):
+    queries: list[tuple[int | str, str, int | None]] = []
+
+    def fake_kv(npu_id, info_type, *, chip_id=None, timeout=60):
+        queries.append((npu_id, info_type, chip_id))
+        if info_type == "board":
+            return {
+                "Chip Name": "Ascend950DT",
+                "NPU Name": "9582",
+                "Software Version": "25.1.rc3",
+                "Firmware Version": "9.2.0",
+                "Serial Number": "SN123",
+            }
+        if info_type == "common":
+            return {"Aicore Count": "32", "Aicore Freq(MHZ)": "1650"}
+        if info_type == "memory":
+            return {"HBM Capacity(MB)": "98304", "HBM Clock Speed(MHz)": "4000"}
+        return {}
+
+    monkeypatch.setattr(accelerator, "query_npu_smi_kv", fake_kv)
+    monkeypatch.setattr(
+        accelerator,
+        "resolve_npu_chip",
+        lambda logic_id, **_k: accelerator.NpuChipInfo(7, 0, int(logic_id), "Ascend950DT"),
+    )
+    monkeypatch.delenv("ASCEND_RT_VISIBLE_DEVICES", raising=False)
+
+    def fail_get_props(_dev):
+        raise AssertionError("should reuse provided props instead of re-querying")
+
+    fake_torch = SimpleNamespace(
+        npu=SimpleNamespace(
+            is_available=lambda: True,
+            current_device=lambda: 0,
+            get_device_properties=fail_get_props,
+        ),
+        cuda=SimpleNamespace(is_available=lambda: False),
+    )
+    props = SimpleNamespace(uuid="NPU-UUID-7", cube_core_num=32, vector_core_num=64)
+    env = accelerator.npu_device_environment(
+        fake_torch, SimpleNamespace(type="npu", index=0), props=props
+    )
+    assert queries == [(7, "board", 0), (7, "common", 0), (7, "memory", 0)]
+    assert env["npu_logic_id"] == "0"
+    assert env["npu_physical_id"] == "7"
+    assert env["npu_chip_id"] == "0"
+    assert env["npu_smi_name"] == "Ascend950DT_9582"
+    assert env["driver_version"] == "25.1.rc3"
+    assert env["npu_uuid"] == "NPU-UUID-7"
 
 
 def test_query_cann_version_from_install_info(tmp_path: Path):
@@ -116,11 +247,11 @@ def test_query_cann_version_from_install_info(tmp_path: Path):
 
 def test_cold_l2_flush_bytes_scales_dynamically_with_reported_l2():
     for reported_l2, expected in [
-        (16 << 20, 64 << 20),   # small SKU floors at MIN_L2_FLUSH_BYTES (64 MiB)
-        (96 << 20, 192 << 20),  # 96 MiB L2 -> 192 MiB flush
-        (112 << 20, 224 << 20), # 112 MiB L2 -> 224 MiB flush
-        (128 << 20, 256 << 20), # 128 MiB L2 -> 256 MiB flush
-        (256 << 20, 512 << 20), # future 256 MiB L2 -> 512 MiB flush
+        (16 << 20, 64 << 20),
+        (96 << 20, 192 << 20),
+        (112 << 20, 224 << 20),
+        (128 << 20, 256 << 20),
+        (256 << 20, 512 << 20),
     ]:
         fake_torch = SimpleNamespace(
             npu=SimpleNamespace(
@@ -134,21 +265,10 @@ def test_cold_l2_flush_bytes_scales_dynamically_with_reported_l2():
         assert npu_timer.npu_cold_l2_flush_bytes(fake_torch, "npu:0") == expected
 
 
-def test_trusted_npu_timer_mspti_spans_multi_kernel_and_rejects_zero_kernels(
-    monkeypatch,
-):
+def _make_fake_mspti_env(monkeypatch, emitted_batches):
     callbacks = []
-    emitted_batches = [
-        # L2 flush iter 0
-        [(1_000_000, 1_400_000)],
-        # target iter 0 (two kernels spanning 2.5 ms)
-        [(2_000_000, 3_000_000), (3_200_000, 4_500_000)],
-        # L2 flush iter 1
-        [(5_000_000, 5_400_000)],
-        # target iter 1 (single kernel spanning 1.25 ms)
-        [(6_000_000, 7_250_000)],
-    ]
     call_idx = {"i": 0}
+    events: list[str] = []
 
     class FakeKernelMonitor:
         def start(self, cb):
@@ -168,6 +288,7 @@ def test_trusted_npu_timer_mspti_spans_multi_kernel_and_rejects_zero_kernels(
     monkeypatch.setenv("KDA_NPU_L2_FLUSH", "read")
     monkeypatch.setattr(npu_timer, "_DRAIN_SETTLE_S", 0.0)
     monkeypatch.setattr(npu_timer, "_DRAIN_POLL_S", 0.0)
+    monkeypatch.setattr(npu_timer, "_DRAIN_TIMEOUT_S", 0.0)
 
     def emit_next():
         i = call_idx["i"]
@@ -178,6 +299,7 @@ def test_trusted_npu_timer_mspti_spans_multi_kernel_and_rejects_zero_kernels(
 
     class FakeBuf:
         def sum(self):
+            events.append("flush")
             emit_next()
             return 0.0
 
@@ -191,9 +313,22 @@ def test_trusted_npu_timer_mspti_spans_multi_kernel_and_rejects_zero_kernels(
         ),
         cuda=SimpleNamespace(is_available=lambda: False),
     )
+    return fake_torch, emit_next, events
 
+
+def test_trusted_npu_timer_mspti_spans_multi_kernel_and_rejects_zero_kernels(
+    monkeypatch,
+):
+    emitted_batches = [
+        [(1_000_000, 1_400_000)],
+        [(2_000_000, 3_000_000), (3_200_000, 4_500_000)],
+        [(5_000_000, 5_400_000)],
+        [(6_000_000, 7_250_000)],
+    ]
+    fake_torch, emit_next, _events = _make_fake_mspti_env(monkeypatch, emitted_batches)
     timer = npu_timer.TrustedNpuTimer("npu:0", torch_mod=fake_torch, mode="mspti")
     assert timer.timer_name == "mspti"
+    assert timer.verifies_kernel_launch is True
     assert timer.estimation_calls == 0
 
     warmups = {"n": 0}
@@ -207,9 +342,89 @@ def test_trusted_npu_timer_mspti_spans_multi_kernel_and_rejects_zero_kernels(
     times = timer.measure(invoke, warmup=2, iters=2)
     assert times == pytest.approx([2.5, 1.25])
 
-    # Anti-cheat: zero kernels emitted must fail closed.
+    # Run measure() end-to-end when the timed call emits no kernel records.
+    fake_torch_zero, _emit_zero, _ = _make_fake_mspti_env(
+        monkeypatch, [[(1_000_000, 1_200_000)], []]
+    )
+    timer_zero = npu_timer.TrustedNpuTimer("npu:0", torch_mod=fake_torch_zero, mode="mspti")
     with pytest.raises(RuntimeError, match="no NPU kernel execution"):
-        npu_timer.span_ms_from_records([])
+        timer_zero.measure(lambda: None, warmup=0, iters=1)
+
+
+def test_eager_timer_flushes_l2_after_input_prepare_in_mspti_and_event_modes(
+    monkeypatch,
+):
+    # MSPTI mode: prepare -> flush -> invoke -> finalize
+    fake_torch, emit_next, events = _make_fake_mspti_env(
+        monkeypatch,
+        [[(1_000_000, 1_200_000)], [(2_000_000, 3_000_000)]],
+    )
+    timer = npu_timer.TrustedNpuTimer("npu:0", torch_mod=fake_torch, mode="mspti")
+
+    def prepare():
+        events.append("prepare")
+        return "in"
+
+    def invoke(arg):
+        assert arg == "in"
+        events.append("invoke")
+        emit_next()
+        return "out"
+
+    def finalize(arg, out, wall_ms):
+        assert arg == "in" and out == "out" and wall_ms >= 0.0
+        events.append("finalize")
+
+    times = timer.measure(
+        invoke, warmup=0, iters=1, prepare=prepare, finalize=finalize
+    )
+    assert times == pytest.approx([1.0])
+    assert events == ["prepare", "flush", "invoke", "finalize"]
+
+    # Event mode: prepare -> flush -> event_start -> invoke -> event_end -> finalize
+    ev_log: list[str] = []
+
+    class FakeEvent:
+        _next_tag = 0
+
+        def __init__(self, enable_timing=False):
+            self.tag = FakeEvent._next_tag
+            FakeEvent._next_tag += 1
+
+        def record(self):
+            ev_log.append("e0" if self.tag % 2 == 0 else "e1")
+
+        def elapsed_time(self, _other):
+            return 0.75
+
+    class FakeBuf:
+        def sum(self):
+            ev_log.append("flush")
+            return 0.0
+
+    monkeypatch.setenv("KDA_NPU_L2_FLUSH", "read")
+    fake_torch_ev = SimpleNamespace(
+        float32="f32",
+        ones=lambda *_a, **_kw: FakeBuf(),
+        npu=SimpleNamespace(
+            Event=FakeEvent,
+            is_available=lambda: True,
+            synchronize=lambda *_a: None,
+            get_device_properties=lambda _d: SimpleNamespace(L2_cache_size=64 << 20),
+        ),
+        cuda=SimpleNamespace(is_available=lambda: False),
+    )
+    ev_timer = npu_timer.TrustedNpuTimer("npu:0", torch_mod=fake_torch_ev, mode="event")
+    assert ev_timer.verifies_kernel_launch is False
+    ev_times = ev_timer.measure(
+        lambda arg: (ev_log.append("invoke"), arg)[1],
+        warmup=0,
+        iters=1,
+        prepare=lambda: (ev_log.append("prepare"), "x")[1],
+        finalize=lambda _a, _o, _w: ev_log.append("finalize"),
+    )
+    assert ev_times == pytest.approx([0.75])
+    assert ev_log == ["prepare", "flush", "e0", "invoke", "e1", "finalize"]
 
 
 def test_trusted_npu_timer_forbids_silent_fallback_when_mspti_missing(monkeypatch):
@@ -227,6 +442,187 @@ def test_trusted_npu_timer_forbids_silent_fallback_when_mspti_missing(monkeypatc
     )
     with pytest.raises(RuntimeError, match="silent timer fallback is forbidden"):
         npu_timer.TrustedNpuTimer("npu:0", torch_mod=fake_torch)
+
+
+def test_snapshot_and_workspace_artifacts_import_harness_without_repo_src(tmp_path: Path):
+    spec = resolve_task("moe")
+    probe = (
+        "import kda.harness.accelerator, kda.harness.pipeline, "
+        "kda.harness.bench_common, kda.harness.candidate_worker, "
+        "kda.harness.trace_judge"
+    )
+    # Minimal check works even without torch installed by verifying accelerator
+    # import directly, and checks full pipeline imports when torch is present.
+    has_torch = importlib.util.find_spec("torch") is not None
+    code = probe if has_torch else "import kda.harness.accelerator"
+
+    env = {k: v for k, v in os.environ.items() if k != "PYTHONPATH"}
+    with task_snapshot(spec.task_dir, tmp_path / "snaps") as snap:
+        done = subprocess.run(
+            [sys.executable, "-I", "-c", f"import sys; sys.path.insert(0, {str(snap)!r}); {code}"],
+            capture_output=True,
+            text=True,
+            env=env,
+            check=False,
+        )
+        assert done.returncode == 0, done.stderr
+
+    ws = tmp_path / "workspace"
+    stage_task_workspace(spec, ws)
+    dataset_root = ws / "repo" / "dataset"
+    done = subprocess.run(
+        [
+            sys.executable,
+            "-I",
+            "-c",
+            f"import sys; sys.path.insert(0, {str(dataset_root)!r}); {code}",
+        ],
+        capture_output=True,
+        text=True,
+        env=env,
+        check=False,
+    )
+    assert done.returncode == 0, done.stderr
+
+
+def test_ascend_languages_load_in_task_toml_and_render_task_md(tmp_path: Path):
+    ascend_langs = ("ascendc", "triton_ascend", "tilelang_ascend", "pypto")
+    for name in ascend_langs:
+        assert name in LANGUAGES
+        prof = get_language(name)
+        assert prof.name == name
+        assert prof.title
+        assert prof.language_rule
+
+    task_dir = tmp_path / "demo_ascend_op"
+    task_dir.mkdir()
+    (task_dir / "TASK.md").write_text(
+        "# Demo ({language.title})\n\n{language.objective}\n{language.authoring_scope}\n{language.language_rule}\n",
+        encoding="utf-8",
+    )
+    (task_dir / "baseline.py").write_text("def run(x): return x\n", encoding="utf-8")
+    (task_dir / "eval.py").write_text("pass\n", encoding="utf-8")
+    (task_dir / "task.toml").write_text(
+        'schema_version = 1\n'
+        'name = "demo_ascend_op"\n'
+        'languages = ["ascendc", "triton_ascend", "tilelang_ascend", "pypto"]\n'
+        '[eval]\nrunner = "script"\nentry = "eval.py"\n'
+        '[size_policy]\nall_large = true\n',
+        encoding="utf-8",
+    )
+
+    spec = load_task_toml(task_dir)
+    assert spec.languages == ascend_langs
+    for lang in ascend_langs:
+        task = Task.load(task_dir, language=lang)
+        rendered = (task.task_dir / "TASK.md").read_text().format_map({"language": task.language})
+        assert "{language." not in rendered
+        assert task.language.title in rendered
+
+
+def test_submit_kernel_and_evaluator_accept_asc_files(tmp_path: Path):
+    submit_path = (
+        Path(__file__).resolve().parents[2]
+        / "src"
+        / "kda"
+        / "resources"
+        / "agent_workspace"
+        / "scripts"
+        / "submit_kernel.py"
+    )
+    mod_spec = importlib.util.spec_from_file_location("kda_submit_kernel_test", submit_path)
+    assert mod_spec is not None and mod_spec.loader is not None
+    submit_mod = importlib.util.module_from_spec(mod_spec)
+    mod_spec.loader.exec_module(submit_mod)
+
+    assert ".asc" in submit_mod.ALLOWED_SUFFIXES
+    assert set(submit_mod.ALLOWED_SUFFIXES) == set(evaluator.DEFAULT_ALLOWED_SUFFIXES)
+
+    sol = tmp_path / "solution"
+    sol.mkdir()
+    (sol / "kernel.py").write_text("def run(x): return x\n", encoding="utf-8")
+    (sol / "mm.asc").write_text("__global__ void mm() {}\n", encoding="utf-8")
+
+    tar_path = tmp_path / "submission.tar.gz"
+    packed = submit_mod.pack_solution(sol, tar_path)
+    assert packed == ["solution/kernel.py", "solution/mm.asc"]
+
+    extracted = evaluator.extract_archive(tar_path, tmp_path / "out")
+    assert sorted(extracted) == ["solution/kernel.py", "solution/mm.asc"]
+
+
+def test_report_accepts_npu_graph_timing_mode():
+    for mode in ("cuda_graph", "npu_graph", "eager"):
+        rep = report.build_report(
+            submission_id="sub-1",
+            kernel="demo_op",
+            created_at_utc="2027-01-01T00:00:00Z",
+            provenance=report.Provenance(
+                benchmarks_sha="deadbeef",
+                artifact_digest="sha256:art",
+                judge_image_digest="sha256:img",
+                gpu_model="Ascend950DT_9582",
+                driver_version="25.1.rc3",
+                cuda_version="CANN 9.3.0-beta.1",
+                timing_mode=mode,
+            ),
+            workloads=(
+                report.WorkloadResult(
+                    workload_id="w0",
+                    size_class="large",
+                    passed=True,
+                    status="ok",
+                    baseline_ms=1.0,
+                    kernel_ms=0.5,
+                    speedup=2.0,
+                ),
+            ),
+        )
+        assert rep.provenance.timing_mode == mode
+        report.validate_report(rep)
+
+
+def test_landlock_fallback_only_catches_unsupported_kernel_errnos(
+    tmp_path: Path, monkeypatch
+):
+    assert fence.is_landlock_unsupported(OSError(errno.ENOSYS, "not implemented"))
+    assert fence.is_landlock_unsupported(OSError(errno.EOPNOTSUPP, "not supported"))
+    assert not fence.is_landlock_unsupported(OSError(errno.EACCES, "denied"))
+    assert not fence.is_landlock_unsupported(OSError(errno.EINVAL, "invalid"))
+
+    pytest.importorskip("torch")
+    from kda.harness import candidate_worker as worker
+
+    monkeypatch.setenv("KDA_ALLOW_NO_LANDLOCK", "1")
+    cand = tmp_path / "kernel.py"
+    cand.write_text("def run(x): return x\n", encoding="utf-8")
+    scratch = tmp_path / "scratch"
+    scratch.mkdir()
+
+    # Non-ENOSYS/EOPNOTSUPP errors must still fail closed even when opted in.
+    monkeypatch.setattr(
+        fence,
+        "confine",
+        lambda **_kw: (_ for _ in ()).throw(OSError(errno.EACCES, "permission denied")),
+    )
+    with pytest.raises(OSError) as excinfo:
+        worker._confine(cand, scratch)
+    assert excinfo.value.errno == errno.EACCES
+
+    # Confirmed unsupported kernel (ENOSYS) invokes fence.set_no_new_privs().
+    called = {"nnp": False}
+    monkeypatch.setattr(
+        fence,
+        "confine",
+        lambda **_kw: (_ for _ in ()).throw(OSError(errno.ENOSYS, "no landlock")),
+    )
+    monkeypatch.setattr(
+        fence,
+        "set_no_new_privs",
+        lambda: called.__setitem__("nnp", True),
+    )
+    worker._confine(cand, scratch)
+    assert called["nnp"] is True
 
 
 def test_npu_lease_clocks_and_native_executor_env(tmp_path: Path, monkeypatch):
@@ -248,6 +644,7 @@ def test_npu_lease_clocks_and_native_executor_env(tmp_path: Path, monkeypatch):
         "kda.backends.native.query_cann_version",
         lambda **_k: "CANN 9.3.0-beta.1",
     )
+    monkeypatch.setattr(accelerator, "query_npu_smi_mapping", lambda **_k: [])
 
     executor = NativeExecutor(
         sys.executable,
@@ -272,7 +669,10 @@ def test_npu_lease_clocks_and_native_executor_env(tmp_path: Path, monkeypatch):
                 argv=(sys.executable, str(script)),
             )
             return await executor.execute(
-                req, ExecHooks(on_output=lambda s, d: out.append(d) if s == "out" else None)
+                req,
+                ExecHooks(
+                    on_output=lambda s, d: out.append(d) if s == "out" else None
+                ),
             )
         finally:
             await executor.aclose()
@@ -288,22 +688,14 @@ def test_npu_lease_clocks_and_native_executor_env(tmp_path: Path, monkeypatch):
     assert "CUDA=\n" in joined
 
 
-def test_ascend_language_profiles_registered():
-    for name in ("ascendc", "triton_ascend", "tilelang_ascend", "pypto"):
-        assert name in LANGUAGES
-        prof = get_language(name)
-        assert prof.name == name
-        assert prof.title
-        assert prof.language_rule
-
-
-def test_candidate_worker_time_batch_respects_zero_estimation_calls(monkeypatch):
+def test_candidate_worker_time_batch_respects_zero_estimation_calls():
+    pytest.importorskip("torch")
     from kda.harness import candidate_worker as worker
 
     sent = []
 
     def messages():
-        for i in range(4):  # 1 warmup + 3 iters, 0 estimation calls (MSPTI)
+        for i in range(4):
             k = i - 1
             step = {"call_index": i, "timed_index": k if k >= 0 else None}
             yield dict(status="need_input", **step)

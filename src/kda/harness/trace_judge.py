@@ -69,7 +69,7 @@ from pathlib import Path
 
 import torch
 
-from kda.accelerator import has_accelerator, synchronize
+from .accelerator import has_accelerator, synchronize
 
 from . import size_policy as _size_policy
 from .acceptance import materialize_inputs

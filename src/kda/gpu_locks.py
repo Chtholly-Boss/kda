@@ -21,7 +21,11 @@ import sys
 from collections.abc import Iterable
 from pathlib import Path
 
-from .accelerator import detect_accelerator, query_npu_smi_processes
+from .harness.accelerator import (
+    detect_accelerator,
+    npu_physical_lock_key,
+    query_npu_smi_processes,
+)
 
 # One directory, shared by the broker and every judge on this host, so a card
 # locked by either is visible to the other.
@@ -75,8 +79,19 @@ def foreign_pids(gpu_index, container_id: str | None = None) -> list[int]:
     if detect_accelerator() == "npu":
         try:
             pids = query_npu_smi_processes(int(gpu_index))
-        except Exception:  # noqa: BLE001 - fail open when npu-smi is unavailable.
-            pids = []
+        except FileNotFoundError:
+            if not _nvml_warned:
+                _nvml_warned = True
+                sys.stderr.write(
+                    "kda: npu-smi unavailable; foreign-process detection disabled\n"
+                )
+            return []
+        if pids is None:
+            sys.stderr.write(
+                f"kda: npu-smi info failed or unparseable for NPU {gpu_index}; "
+                "treating card as occupied\n"
+            )
+            return [-1]
     else:
         try:
             import pynvml
@@ -115,6 +130,8 @@ def foreign_pids(gpu_index, container_id: str | None = None) -> list[int]:
 
 def card_lock_path(gpu, lock_dir: Path = DEFAULT_LOCK_DIR) -> Path:
     """The advisory lock file for one card, shared by broker and judge."""
+    if detect_accelerator() == "npu":
+        return Path(lock_dir) / f"{npu_physical_lock_key(gpu)}.lock"
     return Path(lock_dir) / f"gpu-{gpu}.lock"
 
 

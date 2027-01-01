@@ -27,7 +27,7 @@ from pathlib import Path
 
 import torch
 
-from kda.accelerator import (
+from .accelerator import (
     ASCEND_RUNTIME_ENV_KEYS,
     ASCEND_VISIBLE_ENV,
     backend_module,
@@ -608,7 +608,7 @@ def _capture_npu_environment(device: torch.device) -> dict:
             name: os.environ.get(name, "") for name in ASCEND_RUNTIME_ENV_KEYS
         },
     }
-    env.update(npu_device_environment(torch, device))
+    env.update(npu_device_environment(torch, device, props=props))
     return env
 
 
@@ -909,14 +909,14 @@ def _reset_persisting_l2_cache() -> None:
 _WARMUP_MIN_S = 0.1
 
 
-def _keep_card_busy(invoke, device=None) -> None:
+def _keep_card_busy(invoke) -> None:
     """Run ``invoke`` for at least ``_WARMUP_MIN_S``, idling after every call
     for as long as it took, up to the deadline: back to back, a compute-bound
     kernel would push the card into its power cap instead."""
     deadline = time.perf_counter() + _WARMUP_MIN_S
     while (began := time.perf_counter()) < deadline:
         invoke()
-        synchronize(torch, device)
+        torch.cuda.synchronize()
         now = time.perf_counter()
         idle = now - began
         if now + idle > deadline:

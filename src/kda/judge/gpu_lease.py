@@ -22,7 +22,7 @@ import sys
 import time
 from pathlib import Path
 
-from ..accelerator import (
+from ..harness.accelerator import (
     ASCEND_VISIBLE_ENV,
     detect_accelerator,
     query_npu_smi_device_ids,
